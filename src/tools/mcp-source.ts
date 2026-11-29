@@ -11,6 +11,7 @@ import type {
   RequestMethod,
   RequestOptions,
   ResultTypeMap,
+  Tool as SdkTool,
   ServerCapabilities,
   StandardSchemaV1,
   Task,
@@ -380,6 +381,13 @@ interface RecoveryShape<T> {
 }
 
 /**
+ * A task creation that the {@link TaskClient} reported as a first `error`
+ * message rather than a throw. Typed so the infrastructure marker can refuse
+ * it: a client behind that seam may carry the server's text in that message.
+ */
+class TaskCreationRejectedError extends Error {}
+
+/**
  * Sanitize an untrusted `serverInfo.version` before we store or surface it. The
  * string comes from the MCP server — a Composio gateway or a third-party OAuth
  * server controls it — so drop C0/C1 control characters and cap the length.
@@ -632,6 +640,8 @@ export class McpSource implements ToolSource {
    * terminal instead of reconnecting an orphaned instance.
    */
   private stopped = false;
+  /** Counts deliberate stops so a restart can detect one outside its own stop/start cycle. */
+  private stopGeneration = 0;
 
   /**
    * Listeners notified when this source's enumerable tool set may have
@@ -1758,12 +1768,8 @@ export class McpSource implements ToolSource {
    */
   private async reconnectOnDemand(): Promise<boolean> {
     if (this.client) return true;
-    // isStopped() is checked-then-acted-on (the restart drives stop()/start()), so a
-    // deliberate stop() interleaving after this check could be undone by the restart.
-    // The window is tiny and self-correcting (the completed stop leaves the next call
-    // client===null && stopped, which blocks revival), and HealthMonitor's reconnect
-    // path carries the identical check-then-restart shape — so this matches existing
-    // behavior rather than introducing a new race.
+    // A deliberate stop() that lands after this check is still honoured: the restart
+    // detects an outside stop through `stopGeneration` and stays stopped.
     if (this.isStopped()) return false;
     const now = Date.now();
     if (
@@ -1823,6 +1829,7 @@ export class McpSource implements ToolSource {
   }
 
   async stop(): Promise<void> {
+    this.stopGeneration++;
     // Tell our onclose handlers this is a deliberate teardown — see
     // `stopping` field. Without this, every graceful stop would emit a
     // `source.crashed` event when `transport.close()` triggers onclose.
@@ -2514,29 +2521,34 @@ export class McpSource implements ToolSource {
           // toward its strike budget — see `INFRA_ERROR_META_KEY` for why that
           // matters and why the marker is host-owned.
           //
-          // It requires an allowlisted class AND that the throw is not an
-          // `ProtocolError`. That second condition is stated as what it is — a
-          // denylist of one type, not a proof of transport origin.
+          // It requires an allowlisted class AND that the throw is none of the
+          // types that carry a server's answer: a `ProtocolError`, a
+          // `TaskWireError`, or a `TaskCreationRejectedError`. That is a
+          // denylist of known origins, not proof of transport origin.
           //
           // It is load-bearing because three of the allowlisted classes are
           // decided by regex over the server's own error text: a connector answering
           // `ProtocolError(-32603, "Rate limit exceeded")` — FastMCP's default for an
           // unhandled exception — would otherwise exempt itself from the guard
           // permanently, and a connector relaying a persistent upstream 429 would be
-          // exempted exactly when the guard should trip. An `ProtocolError` IS the
+          // exempted exactly when the guard should trip. A `ProtocolError` IS the
           // server answering, so it never earns the marker.
           //
-          // Residual, deliberately accepted: a bare `Error` is not proof of
-          // transport origin. `startToolAsTask` re-throws a task-creation failure
-          // as `new Error(serverMessage)`, which this admits (#838). An allowlist
-          // over throw TYPES would be worse, not better — `fetch failed` arrives
-          // as a plain TypeError and a reset socket as a generic Error, so it
-          // would drop exactly the cases this exists to mark.
+          // On the task wire a server's error answering `tools/call` rejects as
+          // a `TaskWireError`. A creation failure reported as a first `error`
+          // message is host text on today's wire (`input_required`), but the
+          // `TaskClient` seam exists so the SDK's client can replace the wire,
+          // and a client that reports a server's refusal that way would carry
+          // server text into this decision; `TaskCreationRejectedError` refuses
+          // it. A bare Error is not proof of transport origin, but an allowlist
+          // over throw types would drop transport errors that arrive as a plain
+          // TypeError or generic Error.
           const kind = classifyConnectionFailure(e);
           const infra =
             INFRA_FAILURE_CLASSES.has(kind) &&
             !(e instanceof ProtocolError) &&
-            !(e instanceof TaskWireError)
+            !(e instanceof TaskWireError) &&
+            !(e instanceof TaskCreationRejectedError)
               ? infraErrorMeta()
               : {};
           if (kind === "rate-limited") {
@@ -2995,6 +3007,15 @@ export class McpSource implements ToolSource {
    * over the SDK's own), its answers and the connector's echoed state on a
    * retry, and its progress callback. The SDK hands an `input_required` answer
    * back as it is (`allowInputRequired`) instead of trying to fulfil it here.
+   *
+   * The call names the tool without its output schema, so the SDK checks no
+   * output here: it checks every answer against that schema, an
+   * `input_required` one included, which has no structured content and would
+   * fail. The client checks the typed result against the schema it was
+   * served. The input schema stays, for `Mcp-Param-*` header mirroring.
+   * Once the SDK returns an `input_required` answer before its output check
+   * (modelcontextprotocol/typescript-sdk#3249), the full definition can go
+   * back.
    */
   private callToolForCaller(
     toolName: string,
@@ -3014,10 +3035,17 @@ export class McpSource implements ToolSource {
       },
       {
         allowInputRequired: true,
+        toolDefinition: this.relayedToolDefinition(toolName),
         ...(signal ? { signal } : {}),
         ...(onProgress ? { onprogress: onProgress, resetTimeoutOnProgress: true } : {}),
       },
     );
+  }
+
+  /** The connector's definition of `toolName`, without its output schema. */
+  private relayedToolDefinition(toolName: string): SdkTool {
+    const inputSchema = this.findTool(toolName)?.inputSchema ?? { type: "object" };
+    return { name: toolName, inputSchema: inputSchema as SdkTool["inputSchema"] };
   }
 
   /**
@@ -3167,7 +3195,7 @@ export class McpSource implements ToolSource {
     }
     const firstMsg: TaskStreamMessage = first.value;
     if (firstMsg.type === "error") {
-      throw new Error(
+      throw new TaskCreationRejectedError(
         firstMsg.error?.message ?? `Task creation failed for ${this.name}:${toolName}`,
       );
     }
@@ -3592,9 +3620,17 @@ export class McpSource implements ToolSource {
   }
 
   private async doRestart(): Promise<boolean> {
+    const ownStopGeneration = this.stopGeneration + 1;
     try {
       await this.stop();
+      if (this.stopGeneration !== ownStopGeneration) return false;
       await this.start();
+      if (this.stopGeneration !== ownStopGeneration) {
+        // The outside stop may have completed while start() was still connecting.
+        // Close anything that start() established after that teardown.
+        await this.stop();
+        return false;
+      }
       this.cachedTools = null;
       this.toolsFetchedAt = null;
       this.dead = false;
@@ -3604,6 +3640,7 @@ export class McpSource implements ToolSource {
       });
       return true;
     } catch (err) {
+      if (this.stopGeneration !== ownStopGeneration) return false;
       this.eventSink.emit({
         type: "connector.health",
         data: { source: this.name, event: "source.restart_failed", error: String(err) },
@@ -3797,9 +3834,9 @@ export function classifyConnectionFailure(err: unknown): ConnectionFailure {
   //    `code = response.status`, so a refused POST and a refused mid-stream SSE
   //    reopen both arrive carrying a real numeric 429.
   //  - the MESSAGE catches the paths where that code is already gone.
-  //    `startToolAsTask` re-throws a task-creation failure as a bare
-  //    `new Error(firstMsg.error?.message)`, keeping the server's text and
-  //    dropping everything else. Heterogeneous remotes are the second reason —
+  //    `startToolAsTask` turns a task-creation failure reported as a stream
+  //    message into a `TaskCreationRejectedError` carrying only that text.
+  //    Heterogeneous remotes are the second reason —
   //    the same one that makes session-lost match on text.
   //
   // The `rate limit` stem is deliberately left unanchored: `rate_limit_exceeded`
