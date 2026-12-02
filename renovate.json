@@ -166,6 +166,20 @@
         "custom.regex"
       ],
       "allowedVersions": "<25"
+    },
+    {
+      "description": "The OpenTelemetry JS SDK ships two release trains: stable packages on 2.x (api below 1.10) and experimental 0.x packages, where 0.300.0 and later depend on the 3.x SDK. Renovate moves each package to its own newest release, so a single update otherwise mixes the trains and installs a second @opentelemetry/api, which silently disables tracing. Hold the experimental packages below 0.300.0 and the api below 1.10.0 until the stable packages move to 3.x deliberately; lift both rules in that migration.",
+      "matchPackageNames": [
+        "@opentelemetry/**"
+      ],
+      "matchCurrentVersion": "/^0\\./",
+      "allowedVersions": "<0.300.0"
+    },
+    {
+      "matchPackageNames": [
+        "@opentelemetry/api"
+      ],
+      "allowedVersions": "<1.10.0"
     }
   ],
   "customManagers": [
