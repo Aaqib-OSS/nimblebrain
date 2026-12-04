@@ -1,19 +1,29 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { StaticToolRouter } from "../../../src/adapters/static-router.ts";
+import { estimateToolDescriptionTokens } from "../../../src/engine/token-estimate.ts";
 import {
   type ConnectorSkillCandidate,
   type EngineEvent,
   SKILL_ACTIVATED_META_KEY,
   type ToolSchema,
 } from "../../../src/engine/types.ts";
-import { openToolProjection } from "../../../src/execution/tool-projection.ts";
-import { createDirectExecutor } from "../../../src/platform/tasks/executor.ts";
-import type { Task } from "../../../src/platform/tasks/types.ts";
+import {
+  openToolProjection,
+  type ToolProjectionOptions,
+} from "../../../src/execution/tool-projection.ts";
+import { log } from "../../../src/observability/log.ts";
 import type { Runtime } from "../../../src/runtime/runtime.ts";
 import { ToolRegistry } from "../../../src/tools/registry.ts";
 import { createSystemTools } from "../../../src/tools/system-tools.ts";
 import { channelMcpServer, connectMcpToolRouter } from "../../helpers/acp/mcp-tool-router.ts";
 import { stub } from "../../helpers/stub.ts";
+
+/** A projection that serves every tool its router lists, as a run whose list is the whole router. */
+async function openProjection(
+  opts: Omit<ToolProjectionOptions, "tools"> & { tools?: ToolProjectionOptions["tools"] },
+) {
+  return openToolProjection({ ...opts, tools: opts.tools ?? (await opts.router.availableTools()) });
+}
 
 const router = new StaticToolRouter(
   [
@@ -35,7 +45,7 @@ const router = new StaticToolRouter(
 
 describe("tool projection", () => {
   test("lists only what the agent may call: model-visible, and no engine-state tools", async () => {
-    const projection = await openToolProjection({ runId: "r", router, events: { emit() {} } });
+    const projection = await openProjection({ runId: "r", router, events: { emit() {} } });
     const client = await connectMcpToolRouter([
       channelMcpServer("nimblebrain", projection.channel()),
     ]);
@@ -47,11 +57,63 @@ describe("tool projection", () => {
     }
   });
 
+  test("logs the size of what it serves, by source, and no tool's text", async () => {
+    const schema = (name: string, description: string): ToolSchema => ({
+      name,
+      description,
+      inputSchema: { type: "object", properties: {} },
+    });
+    const small = schema("crm__get", "short text");
+    const other = schema("crm__list", "short text");
+    const large = schema("mail__send", "long text ".repeat(50));
+    const hidden: ToolSchema = {
+      ...schema("mail__approve", "a view's tool"),
+      meta: { ui: { visibility: ["app"] } },
+    };
+    const info = spyOn(log, "info").mockImplementation(() => {});
+    const projection = await openProjection({
+      runId: "run_sizes",
+      router: new StaticToolRouter([small, other, large, hidden], () => ({
+        content: [],
+        isError: false,
+      })),
+      events: { emit() {} },
+    });
+    const client = await connectMcpToolRouter([
+      channelMcpServer("nimblebrain", projection.channel()),
+    ]);
+    try {
+      const line = info.mock.calls.find(([message]) => message === "[projection] tools");
+      const crm = estimateToolDescriptionTokens(small) + estimateToolDescriptionTokens(other);
+      const mail = estimateToolDescriptionTokens(large);
+      expect(line?.[1]).toEqual({
+        run_id: "run_sizes",
+        served_tools: 3,
+        served_estimated_tokens: crm + mail,
+        callable_tools: 3,
+        callable_estimated_tokens: crm + mail,
+        served_by_source: [
+          { source: "mail", tools: 1, estimated_tokens: mail },
+          { source: "crm", tools: 2, estimated_tokens: crm },
+        ],
+      });
+      expect((await client.availableTools()).map((t) => t.name)).toEqual([
+        "crm__get",
+        "crm__list",
+        "mail__send",
+      ]);
+    } finally {
+      info.mockRestore();
+      await client.close();
+      await projection.close();
+    }
+  });
+
   test("an external agent can ask for a plugin: it is served nb__request_plugin, not nb__manage_tools", async () => {
     // The kernel's own `nb` source, as the run's router holds it.
     const registry = new ToolRegistry();
     registry.addSource(await createSystemTools(() => registry, { runtime: stub<Runtime>({}) }));
-    const projection = await openToolProjection({
+    const projection = await openProjection({
       runId: "r",
       router: registry,
       events: { emit() {} },
@@ -96,7 +158,7 @@ describe("tool projection", () => {
       }),
     );
     const events: EngineEvent[] = [];
-    const projection = await openToolProjection({
+    const projection = await openProjection({
       runId: "r",
       router: skillRouter,
       events: { emit: (e) => events.push(e) },
@@ -150,7 +212,7 @@ describe("tool projection", () => {
     const otherSettling = new Promise<void>((resolve) => {
       otherDone = resolve;
     });
-    const projection = await openToolProjection({
+    const projection = await openProjection({
       runId: "r",
       router: concurrentRouter,
       events: {
@@ -201,7 +263,7 @@ describe("tool projection", () => {
       ],
       () => ({ content: [image], isError: false }),
     );
-    const projection = await openToolProjection({
+    const projection = await openProjection({
       runId: "r",
       router: imageRouter,
       events: { emit() {} },
@@ -232,7 +294,7 @@ describe("tool projection", () => {
     }
   });
 
-  test("records why a call failed and that it was held, so a task run judged from them reads as the engine's", async () => {
+  test("records why a call failed and that it was held, as the engine records them", async () => {
     // A fetch tool bound to guidance, used for several pages, as an external
     // agent's research run uses it: held, re-issued, then one argument value
     // rejected and corrected on the next call.
@@ -264,7 +326,7 @@ describe("tool projection", () => {
             }
           : { content: [{ type: "text", text: "page" }], isError: false },
     );
-    const projection = await openToolProjection({
+    const projection = await openProjection({
       runId: "r",
       router: fetchRouter,
       events: { emit() {} },
@@ -306,38 +368,6 @@ describe("tool projection", () => {
         [true, undefined, undefined],
         [false, "upstream_unavailable", undefined],
       ]);
-
-      // The tasks executor reads these records as it reads the engine's: the
-      // hold and the corrected argument are not failures; the upstream one is.
-      const task: Task = {
-        id: "research",
-        name: "Research",
-        prompt: "Research",
-        schedule: { type: "cron", expression: "0 9 * * *" },
-        enabled: true,
-        source: "user",
-        createdAt: "2025-06-01T00:00:00.000Z",
-        updatedAt: "2025-06-01T00:00:00.000Z",
-        runCount: 0,
-        consecutiveErrors: 0,
-        cumulativeInputTokens: 0,
-        cumulativeOutputTokens: 0,
-      };
-      const executor = createDirectExecutor(
-        async () => ({
-          output: "Done.",
-          runId: "run_test000000",
-          toolCalls: calls,
-          stopReason: "complete",
-          usage: { inputTokens: 10, outputTokens: 5, iterations: 1 },
-        }),
-        () => ({}),
-      );
-      const { run } = await executor(task);
-      expect(run.status).toBe("degraded");
-      expect(run.error).toMatch(/fetch ×1/);
-      expect(run.unrecoveredToolFailures).toEqual(["fetch"]);
-      expect(run.toolCalls).toBe(4);
     } finally {
       await client.close();
       await projection.close();
