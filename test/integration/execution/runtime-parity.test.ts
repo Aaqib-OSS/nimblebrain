@@ -687,7 +687,6 @@ describe("a later turn sends each earlier head back unchanged", () => {
     const recorder = recordingModel(
       createEchoModel({
         responses: [
-          // A tool the door serves, so the live call and its replay agree.
           { toolCalls: [{ toolCallId: "c1", toolName: "nb__status", input: "{}" }] },
           { text: "All good." },
           { text: "Still good." },
@@ -737,3 +736,444 @@ describe("a later turn sends each earlier head back unchanged", () => {
     expect(log.prompts[1]).toContain(`User: ${oldHead}`);
   });
 });
+
+// Reasoning an agent closes with its provider metadata is recorded where the
+// native engine records it, so a later turn replays the signed block and the
+// provider's cache holds past it.
+describe("reasoning the agent closes with its metadata", () => {
+  const SIGNATURE = { anthropic: { signature: "sig_1" } };
+  const SIGNED: EchoModelResponse[] = [
+    {
+      reasoning: "Look it up.",
+      reasoningProviderMetadata: SIGNATURE,
+      text: "Let me check. ",
+      toolCalls: [{ toolCallId: "m1", toolName: "lookup", input: '{"q":"answer"}' }],
+    },
+    { text: "The answer is 42." },
+  ];
+  const router = () =>
+    new StaticToolRouter([LOOKUP], () => ({
+      content: [{ type: "text", text: "42" }],
+      isError: false,
+    }));
+  /** Each recorded model message's content, with tool call ids left out: each runtime mints its own. */
+  const recordOf = (sink: Collected) =>
+    sink
+      .of("llm.done")
+      .map((e) =>
+        e.data.content.map((p) => (p.type === "tool-call" ? { ...p, toolCallId: "" } : p)),
+      )
+      .filter((content) => content.length > 0);
+
+  test("the ACP record holds the reasoning as the native record does", async () => {
+    const acpSink = collect();
+    await scriptedRuntime(structuredClone(SIGNED)).execute(resolvedRun(), io(router(), acpSink));
+    const nativeSink = collect();
+    await createNativeRuntime(() =>
+      createEchoModel({ responses: structuredClone(SIGNED) }),
+    ).execute(resolvedRun(), io(router(), nativeSink));
+
+    expect(recordOf(acpSink)[0]?.[0]).toEqual({
+      type: "reasoning",
+      text: "Look it up.",
+      providerMetadata: SIGNATURE,
+    });
+    expect(recordOf(acpSink)).toEqual(recordOf(nativeSink));
+    expect(shape(await replayed(acpSink.events))).toEqual(shape(await replayed(nativeSink.events)));
+  });
+
+  test("a later turn replays the reasoning with its provider options, as native does", async () => {
+    const reply: EchoModelResponse = {
+      reasoning: "Answer directly.",
+      reasoningProviderMetadata: SIGNATURE,
+      text: "All good.",
+    };
+    const recorder = recordingModel(
+      createEchoModel({ responses: [structuredClone(reply), { text: "Still good." }] }),
+    );
+    await twoTurnsThroughTheDoor({ languageModel: recorder.model });
+
+    const turns = [stepsFrom([structuredClone(reply)]), stepsFrom([{ text: "Still good." }])];
+    const scripted = createAcpRuntime(
+      "scripted-acp",
+      scriptedDriver(),
+      scriptedConnection({ script: () => turns.shift() ?? [] }),
+    );
+    const runs: LanguageModelV4Message[][] = [];
+    await twoTurnsThroughTheDoor({
+      languageModel: createEchoModel(),
+      execution: { default: "scripted-acp" },
+      agentRuntimes: [
+        {
+          ...scripted,
+          execute(run, runIo) {
+            runs.push(structuredClone(run.messages));
+            return scripted.execute(run, runIo);
+          },
+        },
+      ],
+    });
+
+    const assistantOf = (messages: LanguageModelV4Message[]) =>
+      messages.filter((m) => m.role === "assistant").map((m) => m.content);
+    const native = assistantOf(recorder.calls.at(-1)?.prompt ?? []);
+    const acp = assistantOf(runs[1] ?? []);
+    // As replay sends it: the stored metadata, and the same bag as the provider's options.
+    expect(JSON.parse(JSON.stringify(acp))).toEqual([
+      [
+        {
+          type: "reasoning",
+          text: "Answer directly.",
+          providerMetadata: SIGNATURE,
+          providerOptions: SIGNATURE,
+        },
+        { type: "text", text: "All good." },
+      ],
+    ]);
+    expect(JSON.stringify(acp)).toBe(
+      JSON.stringify(native, (key, value) => (key === "cacheControl" ? undefined : value)),
+    );
+  });
+});
+
+// Calls one model message made side by side are one assistant message on
+// every runtime: an agent that names each call's model message has them
+// recorded as that message, however their dispatch interleaves, so a later
+// turn replays the message as the model wrote it.
+describe("calls one model message made side by side", () => {
+  const SIGNATURE = { anthropic: { signature: "sig_1" } };
+  const lookup = { toolName: "lookup", input: '{"q":"answer"}' };
+  const PARALLEL: EchoModelResponse[] = [
+    {
+      reasoning: "Look it up twice.",
+      reasoningProviderMetadata: SIGNATURE,
+      text: "Checking both. ",
+      toolCalls: [
+        { toolCallId: "m1", ...lookup },
+        { toolCallId: "m2", ...lookup },
+      ],
+    },
+    { text: "Both say 42." },
+  ];
+  const answer = { content: [{ type: "text" as const, text: "42" }], isError: false };
+  /** Answers once both calls have started, so neither finishes before the other starts. */
+  const together = () => {
+    let started = 0;
+    let release: () => void = () => {};
+    const both = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return new StaticToolRouter([LOOKUP], async () => {
+      if (++started === 2) release();
+      await both;
+      return answer;
+    });
+  };
+  /** Each recorded model message's content, with tool call ids left out: each runtime mints its own. */
+  const recordOf = (sink: Collected) =>
+    sink
+      .of("llm.done")
+      .map((e) =>
+        e.data.content.map((p) => (p.type === "tool-call" ? { ...p, toolCallId: "" } : p)),
+      )
+      .filter((content) => content.length > 0);
+
+  test("the ACP record is one model message with both calls, as the native record is", async () => {
+    const acpSink = collect();
+    await createAcpRuntime(
+      "scripted-acp",
+      scriptedDriver(),
+      scriptedConnection({
+        script: () => stepsFrom(structuredClone(PARALLEL)),
+        parallelCalls: true,
+      }),
+    ).execute(resolvedRun(), io(together(), acpSink));
+    const nativeSink = collect();
+    await createNativeRuntime(() =>
+      createEchoModel({ responses: structuredClone(PARALLEL) }),
+    ).execute(resolvedRun(), io(new StaticToolRouter([LOOKUP], () => answer), nativeSink));
+
+    // Both calls started before either finished.
+    const toolEvents = acpSink.events.filter(
+      (e) => e.type === "tool.start" || e.type === "tool.done",
+    );
+    expect(toolEvents.map((e) => e.type)).toEqual([
+      "tool.start",
+      "tool.start",
+      "tool.done",
+      "tool.done",
+    ]);
+    expect(recordOf(acpSink)[0]?.map((p) => p.type)).toEqual([
+      "reasoning",
+      "text",
+      "tool-call",
+      "tool-call",
+    ]);
+    expect(recordOf(acpSink)).toEqual(recordOf(nativeSink));
+    expect(shape(await replayed(acpSink.events))).toEqual(shape(await replayed(nativeSink.events)));
+  });
+});
+
+// A conversation that holds an attachment keeps `files__read` within reach on
+// every later turn: direct on the native runtime, named in the per-turn head on
+// one that reaches its tools through the call tool, whose list does not change.
+describe("an attachment keeps files__read within reach", () => {
+  // An image travels as a link, with no text naming a file, so the files
+  // skill's triggers do not fire and only the attachment keeps the tool.
+  const ATTACHED = {
+    contentParts: [
+      {
+        type: "resource_link" as const,
+        uri: "files://fl_0123",
+        mimeType: "image/png",
+        name: "a.png",
+      },
+    ],
+    fileRefs: [
+      { id: "fl_0123", filename: "a.png", mimeType: "image/png", size: 9, extracted: false },
+    ],
+  };
+
+  /** Two turns on one conversation, the first carrying an attachment. */
+  async function attachedThenPlain(config: Partial<RuntimeConfig>) {
+    const workDir = mkdtempSync(join(tmpdir(), "attach-carry-"));
+    const runtime = await Runtime.start({
+      identityProvider: devProvider,
+      logging: { disabled: true },
+      workDir,
+      telemetry: { enabled: false },
+      ...config,
+    });
+    try {
+      await provisionTestWorkspace(runtime);
+      const first = await runtime.chat({
+        identity: DEV_IDENTITY,
+        workspaceId: TEST_WORKSPACE_ID,
+        message: "What is in this?",
+        ...ATTACHED,
+      });
+      await runtime.chat({
+        identity: DEV_IDENTITY,
+        workspaceId: TEST_WORKSPACE_ID,
+        conversationId: first.conversationId,
+        message: "And the second part?",
+      });
+    } finally {
+      await runtime.shutdown();
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+
+  test("native: files__read is direct on the attachment's turn and the next", async () => {
+    const recorder = recordingModel(
+      createEchoModel({ responses: [{ text: "A zip." }, { text: "Same zip." }] }),
+    );
+    await attachedThenPlain({ languageModel: recorder.model });
+
+    expect(recorder.calls).toHaveLength(2);
+    for (const call of recorder.calls) {
+      const names = (call.tools ?? []).map((t) => t.name);
+      expect(names).toContain("files__read");
+      expect(names).not.toContain("files__create");
+    }
+  });
+
+  test("acp: files__read is named in each turn's head, and the tool list is the same", async () => {
+    const scripted = createAcpRuntime(
+      "scripted-acp",
+      scriptedDriver(),
+      scriptedConnection({ script: () => [{ text: "ok" }] }),
+    );
+    const runs: { messages: LanguageModelV4Message[]; tools: string[] }[] = [];
+    const recorded: AgentRuntime = {
+      ...scripted,
+      execute(run, runIo) {
+        runs.push({ messages: structuredClone(run.messages), tools: run.tools.map((t) => t.name) });
+        return scripted.execute(run, runIo);
+      },
+    };
+    await attachedThenPlain({
+      languageModel: createEchoModel(),
+      execution: { default: "scripted-acp" },
+      agentRuntimes: [recorded],
+    });
+
+    expect(runs).toHaveLength(2);
+    const [one, two] = runs;
+    expect(two?.tools).toEqual(one?.tools ?? []);
+    expect(one?.tools).not.toContain("files__read");
+    for (const run of runs) {
+      const heads = headsOf(run.messages);
+      expect(heads[heads.length - 1]).toContain("- files__read");
+    }
+  });
+});
+
+// A call that does not run still reaches the model with its result, and a later
+// turn must send that exchange back as it was sent: the call, the result's text,
+// and whether it was an error. Each script makes one call per model message,
+// the shape whose live and replayed message lists line up one for one.
+
+const CREATE_DIGEST = {
+  manifest: { name: "Digest", allowedTools: ["files__*"] },
+  body: "Sum up the files.",
+};
+
+const callTool = (toolCallId: string, input: Record<string, unknown>) => ({
+  toolCalls: [{ toolCallId, toolName: "nb__call_tool", input: JSON.stringify(input) }],
+});
+
+interface UnrunCase {
+  /** Turn 1's model messages; turn 2 answers in text. */
+  script: EchoModelResponse[];
+  /**
+   * The calls an agent worker makes for it, when it can: its tools are the
+   * call tool's, and a name it was not sent never leaves the agent.
+   */
+  acp?: EchoModelResponse[];
+}
+
+/** Read a tool through the call tool, call it with bad input, then call it right. */
+const READ_THEN_CREATE: EchoModelResponse[] = [
+  callTool("c1", { name: "tasks__create" }),
+  callTool("c2", { name: "tasks__create", arguments: { manifest: { name: "Digest" } } }),
+  callTool("c3", { name: "tasks__create", arguments: CREATE_DIGEST }),
+  { text: "Saved." },
+];
+
+// The tasks plugin's app instructions are bound to its tools, so its first
+// write is held until they are read.
+const UNRUN_CALLS: Record<string, UnrunCase> = {
+  "a call to a tool the run does not have": {
+    script: [
+      { toolCalls: [{ toolCallId: "c1", toolName: "crm__gone", input: "{}" }] },
+      callTool("c2", { name: "crm__gone", arguments: {} }),
+      { text: "That tool is gone." },
+    ],
+    acp: [callTool("c1", { name: "crm__gone", arguments: {} }), { text: "That tool is gone." }],
+  },
+  "a first call through the call tool, to an app with instructions": {
+    script: READ_THEN_CREATE,
+    acp: READ_THEN_CREATE,
+  },
+  "a call held for its tool's guidance": {
+    script: [
+      {
+        toolCalls: [
+          { toolCallId: "c1", toolName: "tasks__create", input: JSON.stringify(CREATE_DIGEST) },
+        ],
+      },
+      { text: "I read the guidance first." },
+    ],
+    // An agent worker reaches a tool through the call tool, whose read brings the guidance.
+  },
+};
+
+/** The tool results in a message list, in order. */
+const toolResultsOf = (messages: LanguageModelV4Message[]) =>
+  messages.flatMap((m) =>
+    m.role === "tool" ? m.content.flatMap((p) => (p.type === "tool-result" ? [p.output] : [])) : [],
+  );
+
+describe.each(Object.entries(UNRUN_CALLS))(
+  "a later turn replays %s as it was sent",
+  (_case, { script, acp }) => {
+    test("native: turn 2's first model call starts with turn 1's last call, byte for byte", async () => {
+      const recorder = recordingModel(
+        createEchoModel({ responses: [...structuredClone(script), { text: "Again." }] }),
+      );
+      await twoTurnsThroughTheDoor({ languageModel: recorder.model });
+
+      const turnOneLast = recorder.calls.at(-2)?.prompt ?? [];
+      const turnTwoFirst = recorder.calls.at(-1)?.prompt ?? [];
+      const calls = script.flatMap((r) => r.toolCalls ?? []).length;
+      expect(toolResultsOf(turnOneLast)).toHaveLength(calls);
+      expect(toolResultsOf(turnOneLast).some((o) => o.type === "error-text")).toBe(true);
+      expect(wire(turnTwoFirst.slice(0, turnOneLast.length))).toBe(wire(turnOneLast));
+    });
+
+    test.if(acp !== undefined)(
+      "acp: turn 2 replays each result as the agent received it",
+      async () => {
+        const calls = acp ?? [];
+        const log = emptyLog();
+        const turns = [stepsFrom(structuredClone(calls)), stepsFrom([{ text: "Again." }])];
+        const scripted = createAcpRuntime(
+          "scripted-acp",
+          scriptedDriver(),
+          scriptedConnection({ script: () => turns.shift() ?? [], log }),
+        );
+        const runs: LanguageModelV4Message[][] = [];
+        await twoTurnsThroughTheDoor({
+          languageModel: createEchoModel(),
+          execution: { default: "scripted-acp" },
+          agentRuntimes: [
+            {
+              ...scripted,
+              execute(run, runIo) {
+                runs.push(structuredClone(run.messages));
+                return scripted.execute(run, runIo);
+              },
+            },
+          ],
+        });
+
+        const replayed = toolResultsOf(runs[1] ?? []);
+        expect(log.toolResults).toHaveLength(calls.flatMap((r) => r.toolCalls ?? []).length);
+        expect(log.toolErrors).toContain(true);
+        expect(replayed.map((o) => ("value" in o ? o.value : undefined))).toEqual(log.toolResults);
+        expect(replayed.map((o) => o.type === "error-text")).toEqual(log.toolErrors);
+      },
+    );
+
+    test.if(acp !== undefined)(
+      "acp: turn 2 replays each call and its result under the id the agent sent",
+      async () => {
+        const log = emptyLog();
+        const turns = [stepsFrom(structuredClone(acp ?? [])), stepsFrom([{ text: "Again." }])];
+        const scripted = createAcpRuntime(
+          "scripted-acp",
+          scriptedDriver(),
+          scriptedConnection({ script: () => turns.shift() ?? [], log, sendToolCallIds: true }),
+        );
+        const runs: LanguageModelV4Message[][] = [];
+        await twoTurnsThroughTheDoor({
+          languageModel: createEchoModel(),
+          execution: { default: "scripted-acp" },
+          agentRuntimes: [
+            {
+              ...scripted,
+              execute(run, runIo) {
+                runs.push(structuredClone(run.messages));
+                return scripted.execute(run, runIo);
+              },
+            },
+          ],
+        });
+
+        const turnTwo = runs[1] ?? [];
+        expect(log.toolCallIds).toHaveLength((acp ?? []).flatMap((r) => r.toolCalls ?? []).length);
+        expect(log.toolErrors).toContain(true);
+        expect(toolCallIdsOf(turnTwo, "tool-call")).toEqual(log.toolCallIds);
+        expect(toolCallIdsOf(turnTwo, "tool-result")).toEqual(log.toolCallIds);
+        expect(toolCallNamesOf(turnTwo)).toEqual(log.toolCallIds.map(() => "nb__call_tool"));
+      },
+    );
+  },
+);
+
+/** The ids of a message list's tool calls or tool results, in order. */
+const toolCallIdsOf = (messages: LanguageModelV4Message[], type: "tool-call" | "tool-result") =>
+  messages.flatMap((m) =>
+    m.role === "assistant" || m.role === "tool"
+      ? m.content.flatMap((p) => (p.type === type ? [p.toolCallId] : []))
+      : [],
+  );
+
+/** The tool names of a message list's tool calls, in order. */
+const toolCallNamesOf = (messages: LanguageModelV4Message[]) =>
+  messages.flatMap((m) =>
+    m.role === "assistant"
+      ? m.content.flatMap((p) => (p.type === "tool-call" ? [p.toolName] : []))
+      : [],
+  );

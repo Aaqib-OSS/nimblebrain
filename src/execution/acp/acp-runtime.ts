@@ -33,7 +33,7 @@ import {
 } from "../../model/gateway-refusal.ts";
 import { log } from "../../observability/log.ts";
 import { AgentRuntimeError } from "../agent-runtime-error.ts";
-import { openToolProjection, type ToolProjection } from "../tool-projection.ts";
+import { collectToolCallIds, openToolProjection, type ToolProjection } from "../tool-projection.ts";
 import type { AgentRuntime, ResolvedRun, RunIO, RuntimeDescription } from "../types.ts";
 import { AgentConnectionLostError } from "./connection-lost.ts";
 import type {
@@ -288,7 +288,8 @@ async function openSession(
       ? { isToolEligible: run.config.toolPromotion.isToolEligible }
       : {}),
     schemaReads: run.config.schemaReads ?? [],
-    events: io.events,
+    historyCallIds: collectToolCallIds(run.messages),
+    events: recorder.events,
     signal: run.config.signal,
     maxToolResultSize: run.config.maxToolResultSize,
     ...(run.config.hooks ? { hooks: run.config.hooks } : {}),

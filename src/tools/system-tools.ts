@@ -237,7 +237,8 @@ function readLimitFor(uri: string): number {
  *
  * Walks every `McpSource` in the current workspace registry and returns the
  * first one that resolves the URI. This lets the LLM consume `skill://` and
- * `ui://` URIs referenced in an app's `<app-instructions>` block. After the
+ * `ui://` URIs referenced in an app's `<app-instructions>` block, which reaches
+ * the model with the app's first tool call. After the
  * platform unified on MCP-everywhere (issue #90), every source is an
  * `McpSource` with a uniform `readResource(uri): Promise<ResourceData|null>`
  * — no shape divergence, no type-guard duck-typing.
@@ -247,7 +248,7 @@ function createReadResourceTool(getRegistry: () => ToolRegistry): InProcessTool 
     name: "read_resource",
     annotations: READ_ONLY,
     description:
-      "Read a resource published by an installed app or by the platform. Use this when an app's instructions tell you to load a specific resource, when you need to inspect platform-published context, or to read one of an app's records whole: the URI shapes an app serves are listed under it in an `app-resource-templates` block, and its tool results often carry a record's `uri`. Supported URI schemes include " +
+      "Read a resource published by an installed app or by the platform. Use this when an app's instructions tell you to load a specific resource, when you need to inspect platform-published context, or to read one of an app's records whole: the URI shapes an app serves arrive in an `app-resource-templates` block with that app's instructions, and its tool results often carry a record's `uri`. Supported URI schemes include " +
       `${READ_RESOURCE_SCHEMES_PROSE}, and any connector-published scheme matching the connector's source name. ` +
       "Pass the full URI; the content comes back as text in the tool result.",
     inputSchema: {
@@ -343,20 +344,15 @@ function createStatusTool(
     name: "status",
     annotations: READ_ONLY,
     description:
-      "Get platform status. Default scope shows a concise overview. Use 'connectors' for per-connector health, 'skills' for loaded skills, 'config' for model and limit details, or 'jobs' (org admins only) for the runtime's periodic jobs.",
+      "Get platform status, by `scope`: 'overview' (default), 'connectors' for each connector's health, 'skills' for loaded skills, 'config' for models and limits, or 'jobs' (org admins only) for the runtime's periodic jobs. Pass `name` for one connector or skill.",
     inputSchema: {
       type: "object",
       properties: {
         scope: {
           type: "string",
           enum: ["overview", "connectors", "skills", "config", "jobs"],
-          description:
-            "What to report. 'overview' (default): concise self-portrait. 'connectors': per-connector health/version. 'skills': loaded skills by category. 'config': model slots, providers, limits. 'jobs': each periodic job the runtime runs, its last run and its next (org admins only).",
         },
-        name: {
-          type: "string",
-          description: "Optional name to get detail for a specific connector or skill.",
-        },
+        name: { type: "string" },
       },
     },
     handler: async (input): Promise<ToolResult> => {
@@ -856,6 +852,14 @@ function checkSearchScopeGate(scope: string, features?: ResolvedFeatures): ToolR
   return null;
 }
 
+/**
+ * What a catalog result says about adding a match: the user adds it on the
+ * Plugins page, and one already installed for the job is reconfigured, not
+ * doubled.
+ */
+const CATALOG_GUIDANCE =
+  "\nThe user adds a plugin on the Plugins page. If an installed one already does this job, suggest reconfiguring it instead of adding another.";
+
 /** `search` scope=catalog — keyword-match installable entries from the connector catalog. */
 async function searchCatalog(runtime: Runtime | undefined, query: string): Promise<ToolResult> {
   try {
@@ -901,6 +905,7 @@ async function searchCatalog(runtime: Runtime | undefined, query: string): Promi
       const at = r.address ? `, ${r.address}` : "";
       lines.push(`- **${r.id}** (${r.name}${at}): ${r.description ?? ""}`);
     }
+    lines.push(CATALOG_GUIDANCE);
     return { content: textContent(lines.join("\n")), isError: false };
   } catch {
     return {

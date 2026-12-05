@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+## [0.91.0] - 2026-12-05
+
+### Changed
+
+- An agent worker's later turns reuse the prompt cache after a model call that thought or made parallel tool calls. The run recorder stores reasoning the agent signs (`ai.nimblebrain/provider-metadata` on a closing thought chunk) and replays it as the native engine does, and it records one model message's parallel calls as one assistant message, grouped by `ai.nimblebrain/model-message-id`. [Reserved keys](https://docs.nimblebrain.ai/extensions/reserved-keys/).
+
+## [0.90.0] - 2026-12-04
+
+### Changed
+
+- The starting text and the fixed tools say each procedure once, where it is used: calling an unlisted tool in `nb__call_tool` (agent workers) or `nb__manage_tools` (native), loading a skill in `nb__use_skill`, and file walling in the `files__*` tools. A first turn sends about 1,300 fewer tokens on an agent worker and about 1,500 fewer on the native engine.
+
+## [0.89.0] - 2026-12-04
+
+### Highlights
+
+- **Agent workers see a short, fixed tool list** and reach every other tool through `nb__call_tool`, so a run's tools stay the same from first call to last ([ADR-0080](https://github.com/NimbleBrainInc/nimblebrain/blob/main/adr/0080-an-agent-that-does-not-promote-tools-gets-a-fixed-list-and-calls-the-rest-through-the-call-tool.md)).
+- **Later turns reuse the prompt cache.** A turn replays earlier ones exactly as the model saw them: each turn's runtime context, refused calls, error results and a worker's tool-call ids.
+- **A smaller starting text.** File tools load when a chat needs them, standing-rule guidance loads on "from now on" and "remember this", and each app gets one line, with its full instructions delivered on first use.
+
+### Added
+
+- `ai.nimblebrain/tool-call-id` in `tools/call` `_meta`: a worker that sends the model's tool-use id has its calls recorded under it. [Reserved keys](https://docs.nimblebrain.ai/extensions/reserved-keys/).
+- A built-in `standing-rules` skill, loaded by "from now on", "remember this", "remember that" and "going forward".
+
+### Changed
+
+- `files__create`, `files__list` and `files__read` are found through `nb__search`; a chat with an attachment keeps `files__read` from then on.
+- An app's MCP `instructions` show on its line only as their opening sentences (up to 500 characters); the full text arrives the first time the model uses one of its tools.
+- A server skill whose name starts with `_` is ignored: that prefix is reserved for the host.
+- Each job's outcome counters are exported at 0 from registration.
+
 ## [0.88.0] - 2026-12-04
 
 ### Highlights
