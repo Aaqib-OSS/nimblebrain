@@ -11,6 +11,7 @@ import type { ConversationStreamEvents, TurnFrame } from "../api/schemas/events.
 import { loadBrand } from "../brand/index.ts";
 import { listedServerRecords } from "../catalogs/listed-records.ts";
 import { plainConnectorRecords } from "../catalogs/plain-records.ts";
+import { publishedServerRecords } from "../catalogs/published-records.ts";
 import {
   type CatalogListings,
   createCatalogListings,
@@ -44,7 +45,7 @@ import {
 import { sanitizePlacements } from "../connectors/runtime/defaults.ts";
 import { resolveHostLoopback, setHostLoopbackAlias } from "../connectors/runtime/host-loopback.ts";
 import { setInBandAuthErrorsCatalog } from "../connectors/runtime/in-band-auth-errors.ts";
-import { bindInstanceOAuthClients } from "../connectors/runtime/instance-oauth-clients.ts";
+import { declareInstanceOAuthClients } from "../connectors/runtime/instance-oauth-clients.ts";
 import { ConnectorLifecycleManager } from "../connectors/runtime/lifecycle.ts";
 import {
   assertRuntimeSourceNamesReserved,
@@ -339,7 +340,11 @@ import {
   READ_RESOURCE_TOOL,
   RECORD_READ_MAX_CHARS,
 } from "../tools/system-tools.ts";
-import { runToolFilter, unmatchedAllowedTools } from "../tools/tool-pattern.ts";
+import {
+  runToolFilter,
+  toolNameMatchesPattern,
+  unmatchedAllowedTools,
+} from "../tools/tool-pattern.ts";
 import type { ResourceData, Tool, ToolSource } from "../tools/types.ts";
 import { toToolSchema } from "../tools/types.ts";
 import { ledgerUsageByRun } from "../usage/aggregate.ts";
@@ -356,6 +361,7 @@ import {
   WorkspaceStore,
   type WorkspaceTombstone,
 } from "../workspace/workspace-store.ts";
+import { taskRunUrl } from "../workspace/workspace-url.ts";
 import { createRunAdmission, type RunAdmission } from "./admission.ts";
 import { createCallingUserResolver } from "./calling-user.ts";
 import { chatResponseBody } from "./chat-response.ts";
@@ -1161,15 +1167,12 @@ export class Runtime {
       cacheDir: join(workDir, "cache", "catalogs"),
     });
 
-    // Instance OAuth clients, bound to the URL the catalog publishes for each id
-    // before any connector starts: every connect resolves its client through this
-    // bind, and it is what keeps the operator's secret on the catalog's server.
-    // A listing's bare connector is read first, as every connector-list read is.
-    // Throws on a declared client with no client id or secret.
-    await bindInstanceOAuthClients(() =>
-      new ConnectorCatalog(async () =>
-        listedServerRecords(await catalogListings.snapshots()),
-      ).catalogByIdMap(),
+    // Instance OAuth clients: each declared client's id and secret, resolved now
+    // (throws on a missing one), and the reader that decides at every connect and
+    // install which URL a client serves: the one every configured catalog
+    // publishes its id at, inline or inside a plugin's verified artifact.
+    declareInstanceOAuthClients(async (catalogId) =>
+      publishedServerRecords(await catalogListings.snapshots(), catalogId, { workDir }),
     );
     // Each remote connection reads its entry's in-band auth errors from the
     // catalog when its source is built: a fresh read, so an edit reaches the
@@ -1804,8 +1807,25 @@ export class Runtime {
         if (name) this.announceIdentitySourceChange(name, ownerId);
         captureUnattendedRunEnded(this, wsId, ownerId, run);
       },
+      deliveryRecorded: (_wsId, ownerId) => {
+        const name = CONTRACT_SOURCE_NAMES.get(TASKS_CONTRACT);
+        if (name) this.announceIdentitySourceChange(name, ownerId);
+      },
       metered: (wsId, runId, range) =>
         ledgerUsageByRun(this.getWorkDir(), new Set([runId]), range, wsId).get(runId),
+      dispatch: (opts) => this.dispatchUnattended(opts),
+      matchesTool: (tool, globs) => globs.some((glob) => toolNameMatchesPattern(tool, glob)),
+      runLink: (wsId, runId) => {
+        try {
+          return taskRunUrl(wsId, runId);
+        } catch (err) {
+          // A misconfigured public origin: the rest of the delivery is still worth sending.
+          log.warn("[run-worker] could not build a run link for a delivery", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return "";
+        }
+      },
     });
   }
 
@@ -6442,12 +6462,16 @@ export class Runtime {
       if (value === null) delete models[slot];
       else if (value !== undefined) models[slot] = value;
     }
-    // A slot left unset gets the configured providers' default model, so an
+    // A slot left unset gets the reachable providers' default model, so an
     // install keyed for any one provider works without naming a model. Behind a
-    // model gateway, which reaches every provider, it stays the fallback.
+    // model gateway those are the providers it says it serves; until it has
+    // answered, every provider counts as served and the slot is the fallback.
+    const policy = this.config.modelPolicy?.allowed;
     const fallback = this.config.execution?.modelGateway
-      ? FALLBACK_DEFAULT_MODEL
-      : defaultModelFor(this.config.providers ?? {}, this.config.modelPolicy?.allowed);
+      ? this._gatewayProviders?.served()
+        ? defaultModelFor(this.getProviderConfigs(), policy)
+        : FALLBACK_DEFAULT_MODEL
+      : defaultModelFor(this.config.providers ?? {}, policy);
     return {
       default: models.default ?? fallback,
       fast: models.fast ?? fallback,
