@@ -810,27 +810,53 @@ async function handleListPlugins(
 
 /**
  * How the catalogs' listings show each installed plugin, by address: the
- * entries' display fields, never an artifact. And which ones their catalog no
+ * entries' display fields, never an artifact. Which ones their catalog no
  * longer offers: its listing was read and lists no such entry, or the catalog
  * is no longer configured (ADR-0077: an `available` item stays installed and
  * shows as no longer offered). A catalog that cannot be read says neither,
  * nor does one whose listing dropped an entry as invalid, since that entry may
- * be one it still lists: that item shows as installed, without the flag.
+ * be one it still lists: that item shows as installed, without the flag. And
+ * the digest each one's entry lists now, which says whether it has an update.
  * Only read when some record is installed.
  */
 async function pluginListingFacts(
   ctx: ManageConnectorsContext,
   records: readonly InstalledPluginRecord[],
-): Promise<{ displays: Map<string, PluginDisplay>; notOffered: Set<string> }> {
-  if (records.length === 0) return { displays: new Map(), notOffered: new Set() };
+): Promise<{
+  displays: Map<string, PluginDisplay>;
+  notOffered: Set<string>;
+  listedDigests: Map<string, string>;
+}> {
+  const none = { displays: new Map(), notOffered: new Set<string>(), listedDigests: new Map() };
+  if (records.length === 0) return none;
   const wanted = new Set(records.map((r) => r.address));
   try {
     const snapshots = await ctx.runtime.getCatalogListings().snapshots();
-    return { displays: displaysOf(snapshots, wanted), notOffered: notOfferedOf(snapshots, wanted) };
+    return {
+      displays: displaysOf(snapshots, wanted),
+      notOffered: notOfferedOf(snapshots, wanted),
+      listedDigests: listedDigestsOf(snapshots, wanted),
+    };
   } catch (err) {
     log.warn(`[plugins] listings cannot be read for the plugin list: ${String(err)}`);
-    return { displays: new Map(), notOffered: new Set() };
+    return none;
   }
+}
+
+/**
+ * The digest each wanted address's entry names, from the first catalog that
+ * lists it, as `update_plugin` finds it (`findListedEntry`).
+ */
+function listedDigestsOf(
+  snapshots: readonly CatalogSnapshot[],
+  wanted: ReadonlySet<string>,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const e of snapshots.flatMap((s) => s.entries)) {
+    if (!wanted.has(e.address) || out.has(e.address) || e.digest === undefined) continue;
+    out.set(e.address, e.digest);
+  }
+  return out;
 }
 
 /** The listing entries' display fields for each wanted address, first catalog first. */
@@ -2569,7 +2595,9 @@ async function handleInstallDirectUrl(
 
   const parts = [`Added "${display?.title ?? serverName}" (${install.url}) to this workspace.`];
   if (startWarning) {
-    parts.push(`It did not connect (${startWarning}); start the server, then Reconnect.`);
+    parts.push(
+      `It did not connect (${startWarning}); it retries on its own once the server answers, and Reconnect retries now.`,
+    );
   }
   if (contractWarning) parts.push(contractWarning);
   if (ready.notice) parts.push(ready.notice);
@@ -2649,7 +2677,8 @@ async function refuseDirectServerName(
 /**
  * Start a freshly-added URL connector. Returns a warning when it does not
  * connect (the server is not running yet): the row is written and the
- * instance seeded, so the install has succeeded and Reconnect retries.
+ * instance seeded, so the install has succeeded, and the source stays
+ * registered for `HealthMonitor` to reconnect (`startConnectorSource`).
  */
 async function startDirectSource(
   ctx: ManageConnectorsContext,
@@ -2677,6 +2706,7 @@ async function startDirectSource(
       workspace_id: wsId,
       reason,
     });
+    ctx.runtime.getLifecycle().recordInstallStartFailure(ref.serverName, wsId, reason);
     return reason;
   }
 }
@@ -3441,8 +3471,8 @@ async function resolveInstallWiring(
  * Eager-start a freshly-installed static-credential source (brokered / provider)
  * so the tool list is available immediately, rather than waiting for the next
  * platform boot. Returns a warning string on failure — the install itself has
- * still succeeded (ConnectorRef persisted, seedInstance run), and the next Connect
- * click runs the same start path.
+ * still succeeded (ConnectorRef persisted, seedInstance run), and the source
+ * stays registered for `HealthMonitor` to reconnect (`startConnectorSource`).
  */
 async function eagerStartRemoteSource(
   ctx: ManageConnectorsContext,
@@ -3464,8 +3494,9 @@ async function eagerStartRemoteSource(
     const startWarning = err instanceof Error ? err.message : String(err);
     log.warn(
       `[connector-tools] ${action.auth} eager-start failed for ${entry.name} in ${wsId} ` +
-        `(install succeeded; click Connect to retry): ${startWarning}`,
+        `(install succeeded; the source retries on its own): ${startWarning}`,
     );
+    ctx.runtime.getLifecycle().recordInstallStartFailure(ref.serverName, wsId, startWarning);
     return startWarning;
   }
 }
@@ -3489,7 +3520,7 @@ interface RemoteInstallMessageParts {
  *
  * **All three parts belong in this sentence, and they are separate because they
  * mean different things.** A contract violation folded into the eager-start
- * clause would render as "Source eager-start failed" for a connector whose source
+ * clause would render as "Source did not start" for a connector whose source
  * is up, sending the operator to click Connect on a live connection. Dropping the
  * contract warning from here would make it invisible, which is worse: the engine
  * feeds the model a tool result's `content` and never its `structuredContent`,
@@ -3505,7 +3536,9 @@ function remoteInstallMessage(
 ): string {
   const parts = [`Installed "${entryName}" in this workspace.`];
   if (startWarning) {
-    parts.push(`Source eager-start failed (${startWarning}) — click Connect to retry.`);
+    parts.push(
+      `Source did not start (${startWarning}); it retries on its own, and Connect retries now.`,
+    );
   }
   if (contractWarning) parts.push(contractWarning);
   // Last, because it is the one sentence about what happens next rather than
