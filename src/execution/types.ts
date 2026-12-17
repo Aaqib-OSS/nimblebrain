@@ -61,14 +61,26 @@ export interface RuntimeCapabilities {
   promotesTools: boolean;
   /**
    * The model id the runtime's runs are recorded under, for an agent that
-   * brings its own model and its own access to it (a vendor's CLI signed in to
-   * a person's subscription), so the run's model names nothing it calls.
-   * Such a runtime also executes the door's own model work (a title, a
-   * history fold's summary) as runs, because nothing else can spend that
-   * access (`Runtime.completeOnRuntime`). Absent: the runtime calls the run's
-   * model, and the door calls it too.
+   * brings its own access to models (a vendor's CLI signed in to a person's
+   * subscription), which bills its calls elsewhere: the catalog has no rates
+   * for the id, so it costs $0 (`costBreakdown`), and a run the agent reports
+   * no per-call usage for is not priced at a provider's rates. It holds whether the agent runs a model of its own or the
+   * run's (`modelProvider`). Such a runtime also executes the door's own model
+   * work (a title, a history fold's summary) as runs, because nothing else can
+   * spend that access (`Runtime.completeOnRuntime`); the agent picks the model
+   * for that work. Absent: the runtime calls the run's model, and the door
+   * calls it too.
    */
   ownModel?: string;
+  /**
+   * The provider whose catalog models the agent runs, each run on the one the
+   * run names (ACP's `model` session config option, `chooseModel`), for an
+   * agent that brings its own access to them. Its provider is then the only
+   * one runs on it can use (`Runtime.getProviderConfigs`). Absent: the agent
+   * runs the model it was started on, or calls the run's model through the
+   * installation's providers.
+   */
+  modelProvider?: string;
 }
 
 /**
