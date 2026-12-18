@@ -10,13 +10,14 @@ import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LanguageModelV4, LanguageModelV4Prompt } from "@ai-sdk/provider";
+import { nativeFallbackTotal } from "../../../src/api/metrics.ts";
 import type { ConversationEvent } from "../../../src/conversation/types.ts";
 import { createAcpRuntime } from "../../../src/execution/acp/acp-runtime.ts";
 import type { UserIdentity } from "../../../src/identity/provider.ts";
 import { Runtime } from "../../../src/runtime/runtime.ts";
 import type { RuntimeConfig, TaskRequest } from "../../../src/runtime/types.ts";
 import { usageMonthDir, usageMonthOf } from "../../../src/usage/paths.ts";
-import type { UsageLedgerEntry } from "../../../src/usage/types.ts";
+import type { ModelUsageLedgerEntry } from "../../../src/usage/types.ts";
 import { emptyLog, scriptedConnection, scriptedDriver } from "../../helpers/acp/scripted-agent.ts";
 import { devProvider } from "../../helpers/dev-provider.ts";
 import { createEchoModel } from "../../helpers/echo-model.ts";
@@ -103,13 +104,30 @@ function userTexts(prompt: LanguageModelV4Prompt | undefined): string[] {
 }
 
 /** The usage ledger's lines for one conversation. */
-function ledgerLines(conversationId: string): UsageLedgerEntry[] {
+function ledgerLines(conversationId: string): ModelUsageLedgerEntry[] {
   const dir = usageMonthDir(workDir, usageMonthOf(new Date()));
   return readdirSync(dir)
     .filter((f) => f.endsWith(".jsonl"))
     .flatMap((f) => readFileSync(join(dir, f), "utf-8").split("\n").filter(Boolean))
-    .map((l) => JSON.parse(l) as UsageLedgerEntry)
+    .map((l) => JSON.parse(l) as ModelUsageLedgerEntry)
     .filter((l) => l.conversationId === conversationId);
+}
+
+/** `nb_native_fallback_total` by term. */
+async function fallbacks(): Promise<Record<string, number>> {
+  const metric = await nativeFallbackTotal.get();
+  return Object.fromEntries(metric.values.map((s) => [String(s.labels.term), s.value]));
+}
+
+/** How each fallback term moved across `act`. */
+async function fallbacksDuring(act: () => Promise<unknown>): Promise<Record<string, number>> {
+  const before = await fallbacks();
+  await act();
+  const after = await fallbacks();
+  return {
+    spend_accounts: (after.spend_accounts ?? 0) - (before.spend_accounts ?? 0),
+    max_run_input_tokens: (after.max_run_input_tokens ?? 0) - (before.max_run_input_tokens ?? 0),
+  };
 }
 
 /** The runtime each `execution.bound` of a task run names, from the run's own sink. */
@@ -208,7 +226,7 @@ describe("runtime selection", () => {
     });
 
     // The title call is forked after the turn returns.
-    let title: UsageLedgerEntry | undefined;
+    let title: ModelUsageLedgerEntry | undefined;
     for (let i = 0; i < 50 && !title; i++) {
       title = ledgerLines(external.conversationId).find((l) => l.source === "title");
       if (!title) await Bun.sleep(20);
@@ -223,36 +241,70 @@ describe("runtime selection", () => {
 
   test("a run that names spend accounts executes on the native runtime when the default has no spend gate", async () => {
     config.execution = { ...config.execution, default: "scripted-acp" };
-    const bound = await taskRuntimeOf({
-      prompt: "budgeted",
-      workspaceId: TEST_WORKSPACE_ID,
-      identity: USER,
-      spendAccounts: [{ id: "t:1", unit: "input_tokens", remaining: 1_000_000 }],
+    let bound: string[] = [];
+    const moved = await fallbacksDuring(async () => {
+      bound = await taskRuntimeOf({
+        prompt: "budgeted",
+        workspaceId: TEST_WORKSPACE_ID,
+        identity: USER,
+        spendAccounts: [{ id: "t:1", unit: "input_tokens", remaining: 1_000_000 }],
+      });
     });
 
     expect(bound).toEqual(["native"]);
+    expect(moved).toEqual({ spend_accounts: 1, max_run_input_tokens: 0 });
   });
 
   test("a run that caps its input tokens executes on the native runtime when the default has no spend gate", async () => {
     config.execution = { ...config.execution, default: "scripted-acp" };
-    const bound = await taskRuntimeOf({
-      prompt: "capped",
-      workspaceId: TEST_WORKSPACE_ID,
-      identity: USER,
-      maxRunInputTokens: 1_000_000,
+    let bound: string[] = [];
+    const moved = await fallbacksDuring(async () => {
+      bound = await taskRuntimeOf({
+        prompt: "capped",
+        workspaceId: TEST_WORKSPACE_ID,
+        identity: USER,
+        maxRunInputTokens: 1_000_000,
+      });
     });
 
     expect(bound).toEqual(["native"]);
+    expect(moved).toEqual({ spend_accounts: 0, max_run_input_tokens: 1 });
   });
 
   test("a run with neither executes on the default", async () => {
     config.execution = { ...config.execution, default: "scripted-acp" };
-    const bound = await taskRuntimeOf({
-      prompt: "unbudgeted",
-      workspaceId: TEST_WORKSPACE_ID,
-      identity: USER,
+    let bound: string[] = [];
+    const moved = await fallbacksDuring(async () => {
+      bound = await taskRuntimeOf({
+        prompt: "unbudgeted",
+        workspaceId: TEST_WORKSPACE_ID,
+        identity: USER,
+      });
     });
 
     expect(bound).toEqual(["scripted-acp"]);
+    expect(moved).toEqual({ spend_accounts: 0, max_run_input_tokens: 0 });
+  });
+
+  test("a budgeted run on an installation whose default is native is not a fallback", async () => {
+    const configured = config.execution;
+    config.execution = {};
+    try {
+      let bound: string[] = [];
+      const moved = await fallbacksDuring(async () => {
+        bound = await taskRuntimeOf({
+          prompt: "native budgeted",
+          workspaceId: TEST_WORKSPACE_ID,
+          identity: USER,
+          spendAccounts: [{ id: "t:2", unit: "input_tokens", remaining: 1_000_000 }],
+          maxRunInputTokens: 1_000_000,
+        });
+      });
+
+      expect(bound).toEqual(["native"]);
+      expect(moved).toEqual({ spend_accounts: 0, max_run_input_tokens: 0 });
+    } finally {
+      config.execution = configured;
+    }
   });
 });

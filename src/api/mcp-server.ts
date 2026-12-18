@@ -94,6 +94,9 @@ import { IDENTITY_SOURCES, isPersonalConnectorName } from "../tools/identity-sou
 import { McpSource } from "../tools/mcp-source.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { McpCaller, TaskOwnerContext, ToolSource } from "../tools/types.ts";
+import { recordToolUsage } from "../usage/record.ts";
+import { readUsageReport } from "../usage/tool-report.ts";
+import type { ToolUsageItem } from "../usage/types.ts";
 import { splitInnerToolName } from "../util/tool-name.ts";
 import { toWireJson } from "../util/wire-json.ts";
 import { listFileResources, readFileResource } from "./file-doors.ts";
@@ -108,6 +111,7 @@ import {
   TASKS_EXTENSION_ID,
   type TaskAwareSource,
   type TaskScope,
+  type TaskUsage,
 } from "./mcp-modern-tasks.ts";
 import { apiError } from "./types.ts";
 
@@ -172,6 +176,9 @@ export interface McpRequestContext {
  * (identity, workspace, grant). Constructed in `startServer`, threaded through
  * `AppContext`, used by `routes/mcp.ts`.
  */
+/** How many finished tasks' usage the door remembers recording. */
+const MAX_USAGE_RECORDED_TASKS = 10_000;
+
 export class McpServerHost {
   /** User-Agents already logged by `logRefusedClient`. */
   private readonly seenRefusedClients = new Set<string>();
@@ -182,6 +189,14 @@ export class McpServerHost {
    * get `-32602` and start the call again.
    */
   private readonly roundKey = randomBytes(32);
+  /**
+   * Tasks whose usage report is recorded already, so a terminal outcome polled
+   * any number of times is recorded once (ADR-0084). In process and bounded:
+   * the runtime runs one replica (see `src/api/AGENTS.md`, "Running more than
+   * one replica"), and the oldest ids leave first, long after their task's
+   * outcome has been read.
+   */
+  private readonly usageRecordedTasks = new Set<string>();
 
   /**
    * `runtime` serves `tools/list` (the caller's identity tools, via
@@ -191,6 +206,28 @@ export class McpServerHost {
    */
   constructor(runtime?: Runtime) {
     this.runtime = runtime ?? null;
+  }
+
+  /**
+   * Record a finished task's usage report once, attributed to the polling
+   * request's identity and workspace: the task's owner check makes them the
+   * ones that started it. No second `bridge.tool.done` goes out, since the
+   * task's acceptance was recorded as the call.
+   */
+  private recordTaskUsage(requestCtx: McpRequestContext, usage: TaskUsage): void {
+    const key = JSON.stringify([requestCtx.workspaceId, usage.source, usage.taskId]);
+    if (this.usageRecordedTasks.has(key)) return;
+    this.usageRecordedTasks.add(key);
+    if (this.usageRecordedTasks.size > MAX_USAGE_RECORDED_TASKS) {
+      const oldest = this.usageRecordedTasks.values().next().value;
+      if (oldest !== undefined) this.usageRecordedTasks.delete(oldest);
+    }
+    const clientName = usage.scoped ? undefined : clientNameOf(usage.meta);
+    recordToolUsage(`${usage.source}__${usage.toolName ?? "unknown"}`, usage.items, {
+      userId: requestCtx.identity?.id ?? null,
+      workspaceId: requestCtx.workspaceId,
+      ...(clientName ? { clientName } : {}),
+    });
   }
 
   /**
@@ -216,7 +253,9 @@ export class McpServerHost {
     } else {
       const taskReply = await answerModernTaskRequest(
         request,
-        modernTaskContext(this.runtime, requestCtx),
+        modernTaskContext(this.runtime, requestCtx, (usage) =>
+          this.recordTaskUsage(requestCtx, usage),
+        ),
         (meta) => taskScope(meta, requestCtx.workspaceId),
       );
       if (taskReply) return taskReply;
@@ -413,14 +452,17 @@ function createHandlers(
     }
 
     // ── Stage 3: every call that is not an app's is an agent's, held to "model"
-    if (!isAppCall(appSource, requestCtx)) {
+    const appCall = isAppCall(appSource, requestCtx);
+    if (!appCall) {
       await assertAgentMayCall(routed.source, routed.toolName, name);
     }
+
+    const clientName = outsideClientName(appCall, ask.clientName);
+    const dispatch = toolDispatch(runtime, name, appCall, clientName);
 
     // Identity request (bare `<source>__<tool>`): dispatch against the caller's
     // identity, no workspace. See `executeIdentityToolCall` for the rationale.
     if (routed.kind === "identity") {
-      const appCall = isAppCall(appSource, requestCtx);
       return executeIdentityToolCall(
         routed,
         name,
@@ -430,7 +472,8 @@ function createHandlers(
         requestCtx,
         runtime,
         appCall,
-        outsideClientName(appCall, request.params._meta),
+        dispatch,
+        clientName,
       );
     }
     return executeWorkspaceToolCall(
@@ -442,6 +485,7 @@ function createHandlers(
       runtime,
       features,
       requestCtx,
+      dispatch,
     );
   };
 
@@ -883,6 +927,7 @@ function createServer(
     };
     const result = await handlers.callTool(request, {
       optedIn: optsInToTasks(capabilities),
+      clientName: clientNameOf(envelope),
       caller,
     });
     if (isInputRequiredResult(result)) {
@@ -975,6 +1020,7 @@ type TaskAwareSourceHandle = NonNullable<ReturnType<ToolRegistry["findTaskAwareS
  * to the tasks extension, so the door tasks a call to a tool that can run as one.
  */
 type TaskAsk = {
+  clientName?: string;
   optedIn: boolean;
   /** The client's side of the protocol, forwarded to a connector the call runs inline on. */
   caller?: McpCaller;
@@ -1018,6 +1064,85 @@ function roundFor(
   return round;
 }
 
+type Dispatch = <T extends object>(ctx: RequestContext, execute: () => Promise<T>) => Promise<T>;
+
+/**
+ * Run one dispatched call in its request context and record it: one
+ * `bridge.tool.done`, the call record every door outside a run emits, which the
+ * workspace log, metrics and analytics read. Only a dispatch is recorded (role,
+ * permission and capability refusals run no tool), and a request for input is
+ * an intermediate answer: only the completed retry is recorded.
+ */
+function toolDispatch(
+  runtime: Runtime,
+  name: string,
+  appCall: boolean,
+  clientName?: string,
+): Dispatch {
+  const via = appCall ? "app" : "mcp";
+  return (ctx, execute) =>
+    runWithRequestContext(ctx, async () => {
+      const start = performance.now();
+      let ok: boolean | undefined = false;
+      let usage: ToolUsageItem[] | null = null;
+      try {
+        const result = await execute();
+        ok = callOutcome(result);
+        // A task's acceptance carries no report; its outcome does (`tasks/get`).
+        if ("_meta" in result) usage = readUsageReport(result._meta);
+        return result;
+      } finally {
+        if (ok !== undefined) {
+          const ms = Math.round(performance.now() - start);
+          recordDoorCall(runtime, ctx, {
+            name,
+            ok,
+            ms,
+            via,
+            ...(clientName ? { clientName } : {}),
+            ...(usage ? { usage } : {}),
+          });
+        }
+      }
+    });
+}
+
+/** Whether a dispatched call succeeded, or `undefined` for a request for input, which completes on its retry. */
+function callOutcome(result: object): boolean | undefined {
+  if ("inputRequired" in result && result.inputRequired) return undefined;
+  return !("isError" in result && result.isError);
+}
+
+/** Emit the call's `bridge.tool.done`. Recording a call never changes its answer. */
+function recordDoorCall(
+  runtime: Runtime,
+  ctx: RequestContext,
+  call: {
+    name: string;
+    ok: boolean;
+    ms: number;
+    via: "app" | "mcp";
+    clientName?: string;
+    usage?: ToolUsageItem[];
+  },
+): void {
+  const { clientName, ...rest } = call;
+  try {
+    runtime.getEventSink().emit({
+      type: "bridge.tool.done",
+      data: {
+        ...rest,
+        id: `mcp_${crypto.randomUUID().slice(0, 8)}`,
+        userId: ctx.identity?.id ?? null,
+        workspaceId: ctx.workspaceId ?? null,
+        ...(clientName && call.via === "mcp" ? { clientName } : {}),
+      },
+    });
+  } catch {
+    // A failing sink must not turn a completed call into an error.
+  }
+}
+
 /**
  * A `tools/call` answer: the tool's result, the task it runs as, or the input
  * the connector needs from the client first.
@@ -1041,6 +1166,7 @@ function runsAsTask(
 function modernTaskContext(
   runtime: Runtime | null,
   requestCtx: McpRequestContext,
+  recordTaskUsage: (usage: TaskUsage) => void,
 ): ModernTaskContext | null {
   const identityId = requestCtx.identity?.id;
   if (!runtime || !identityId) return null;
@@ -1050,6 +1176,7 @@ function modernTaskContext(
     identityId,
     findSource: (name) =>
       runtime.getRegistryForWorkspace(wsId).findTaskAwareSource(name) as TaskAwareSource | null,
+    recordTaskUsage,
   };
 }
 
@@ -1186,7 +1313,8 @@ async function executeIdentityToolCall(
   requestCtx: McpRequestContext,
   runtime: Runtime,
   /** Whether an app view in the first-party shell made the call (`isAppCall`). */
-  appCall = false,
+  appCall: boolean,
+  dispatch: Dispatch,
   /** The outside client's own name for itself, when it gave one (`clientNameOf`). */
   clientName?: string,
 ): Promise<ToolCallAnswer> {
@@ -1234,7 +1362,7 @@ async function executeIdentityToolCall(
     ...(clientName ? { clientName } : {}),
   };
 
-  const idResult = await runWithRequestContext(identityCtx, () =>
+  const idResult = await dispatch(identityCtx, () =>
     routed.source.execute(bare, (args ?? {}) as Record<string, unknown>, undefined, {
       ...(ask.caller ? { caller: ask.caller } : {}),
     }),
@@ -1264,6 +1392,7 @@ async function executeWorkspaceToolCall(
   runtime: Runtime,
   features: ResolvedFeatures,
   requestCtx: McpRequestContext,
+  dispatch: Dispatch,
 ): Promise<ToolCallAnswer> {
   const { context: workspaceContext, toolName: innerToolName, source } = routed;
 
@@ -1333,7 +1462,7 @@ async function executeWorkspaceToolCall(
   };
 
   if (asTask && sourceName && taskAwareSource) {
-    const created = await runWithRequestContext(reqCtx, () =>
+    const created = await dispatch(reqCtx, () =>
       taskAwareSource.startToolAsTask(localName, (args ?? {}) as Record<string, unknown>, {
         ownerContext: ownerContextFor(wsId, requestCtx, sourceName),
       }),
@@ -1349,7 +1478,7 @@ async function executeWorkspaceToolCall(
   // `structuredContent` — dropping it silently violated `CallToolResult must be
   // returned as-is`. `_meta` propagation is a no-op today because the engine's
   // ToolResult shape doesn't carry `_meta`.
-  const result = await runWithRequestContext(reqCtx, () =>
+  const result = await dispatch(reqCtx, () =>
     source.execute(localName, (args ?? {}) as Record<string, unknown>, undefined, {
       ...(ask.caller ? { caller: ask.caller } : {}),
     }),
@@ -1573,12 +1702,8 @@ export function clientNameOf(meta: Record<string, unknown> | undefined): string 
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-/** The outside client's name for a call that is not the shell's own; the shell's calls carry none. */
-function outsideClientName(
-  appCall: boolean,
-  meta: Record<string, unknown> | undefined,
-): string | undefined {
-  return appCall ? undefined : clientNameOf(meta);
+function outsideClientName(appCall: boolean, clientName?: string): string | undefined {
+  return appCall ? undefined : clientName;
 }
 
 function scopedSourceName(meta: Record<string, unknown> | undefined): string | undefined {

@@ -22,7 +22,7 @@ import type { ConnectorUiMeta, PlacementDeclaration } from "../../connectors/run
 import type { UnattendedDispatchClassification } from "../../orchestrator/unattended-dispatch.ts";
 import type { SealFailureReason } from "../../tools/credential-store.ts";
 import type { RelayedServerNotificationMethod } from "../../tools/server-notifications.ts";
-import type { TokenUsage } from "../../usage/types.ts";
+import type { TokenUsage, ToolUsageItem } from "../../usage/types.ts";
 import type { ResourceLinkInfo } from "../content-helpers.ts";
 import type { FinishReason, StopReason, ToolResult } from "../types.ts";
 
@@ -345,6 +345,12 @@ export const RunErrorPayload = Type.Object({
   runId: Type.String(),
   error: Type.String({ description: "The error's message." }),
   type: Type.String({ description: "The error's class name." }),
+  code: Type.Optional(
+    Type.String({
+      description:
+        "The agent runtime's failure code, when the run failed because its agent runtime did: an `AgentRuntimeError` code (`agent_busy`, `agent_unreachable`, ...) or `agent_connection_lost`. Absent for any other failure.",
+    }),
+  ),
 });
 export type RunErrorPayload = Static<typeof RunErrorPayload>;
 
@@ -422,6 +428,11 @@ export const ToolDonePayload = Type.Object({
     }),
   ),
   schemaRead: Type.Optional(SchemaRead),
+  usage: Type.Optional(
+    opaque<ToolUsageItem[]>(
+      "What the call used, as the server reported it (ADR-0084): one entry per meter.",
+    ),
+  ),
   consecutiveRepeats: Type.Optional(Type.Number()),
   workspaceId: Type.Optional(
     Type.String({ description: "The workspace the call ran in, stamped by the runtime." }),
@@ -620,7 +631,13 @@ export const BridgeToolCallPayload = Type.Object({
 });
 export type BridgeToolCallPayload = Static<typeof BridgeToolCallPayload>;
 
-/** A bridge tool call finished. */
+/**
+ * A tool call made outside any run finished: the record every door outside a
+ * run emits once per completed call (a run's calls are `tool.done`). `via` is
+ * the door: `shell` for the web shell's REST tool call, `app` for an app view
+ * and `mcp` for an outside client at `/mcp/<wsId>`. `clientName` is the outside
+ * client's self-reported name, only on `mcp`.
+ */
 export const BridgeToolDonePayload = Type.Object({
   name: Type.String(),
   id: Type.String(),
@@ -628,6 +645,13 @@ export const BridgeToolDonePayload = Type.Object({
   ms: Type.Number(),
   userId: Type.Union([Type.String(), Type.Null()]),
   workspaceId: Type.Union([Type.String(), Type.Null()]),
+  via: Type.Union([Type.Literal("shell"), Type.Literal("app"), Type.Literal("mcp")]),
+  clientName: Type.Optional(Type.String()),
+  usage: Type.Optional(
+    opaque<ToolUsageItem[]>(
+      "What the call used, as the server reported it (ADR-0084): one entry per meter.",
+    ),
+  ),
 });
 export type BridgeToolDonePayload = Static<typeof BridgeToolDonePayload>;
 
