@@ -2,7 +2,8 @@
  * Usage aggregation — the ONE reader of tenant-level spend.
  *
  * Source of truth: the durable usage ledger (`src/usage/ledger.ts`), one line
- * per priced LLM call. Scanning `llm.response` events out of conversation
+ * per priced LLM call, beside tool report entries and connector calls, which
+ * are read apart. Scanning `llm.response` events out of conversation
  * JSONL files would make usage a function of whether a conversation file
  * happened to exist — so task runs, sub-agent runs, the background briefing
  * and deleted workspaces would all spend money it never saw.
@@ -27,11 +28,15 @@ import {
   type UsageGroupBy,
   type UsageOrigin,
   type UsageStackBy,
+  type UsageToolGroupBy,
 } from "../platform/schemas/usage.ts";
 import { costBreakdown } from "./cost.ts";
 import { isBackfillShard, usageMonthDir, usageMonthsInRange } from "./paths.ts";
 import { addDecimal } from "./tool-report.ts";
 import {
+  type CallLedgerEntry,
+  isCallLedgerLine,
+  isModelLedgerLine,
   isToolLedgerLine,
   type ModelUsageLedgerEntry,
   type ToolUsageLedgerEntry,
@@ -44,8 +49,9 @@ import {
 
 /**
  * One model-call ledger line, as the aggregation reads it. Tool lines
- * (`kind: "tool"`) are read apart, into {@link ToolUsageTotal}, and never reach
- * anything that sums tokens or model cost.
+ * (`kind: "tool"`) are read apart, into {@link ToolUsageTotal}, and call lines
+ * (`kind: "call"`) into {@link ToolCallTotal}; neither reaches anything that
+ * sums tokens or model cost.
  *
  * `rates` is the difference that matters: present means the line prices from
  * what it cost at the time, absent means the catalog did not know the model and
@@ -173,6 +179,11 @@ export function computeCacheHitRate(t: {
  * `unpricedEntries`; otherwise they stand in a row with no `cost`.
  */
 export interface ToolUsageTotal {
+  /**
+   * The row's value of the requested `toolGroupBy` dimension; null for a
+   * `client` row of calls that named no client. Absent without `toolGroupBy`.
+   */
+  key?: string | null;
   server: string;
   meter: string;
   unit: string;
@@ -185,11 +196,50 @@ export interface ToolUsageTotal {
   unpricedEntries: number;
 }
 
+/**
+ * A server that reported tool usage in the period, with how many entries. A
+ * server absent here reported nothing, which is unknown rather than free.
+ */
+export interface ToolServerSummary {
+  server: string;
+  entries: number;
+}
+
+/**
+ * The connector calls of one server in the period (ADR-0084), whether or not
+ * they reported usage: a fact the host observed, not a figure about usage.
+ */
+export interface ToolCallTotal {
+  /**
+   * The row's value of the requested `toolGroupBy` dimension; null for a
+   * `client` row of calls that named no client, or a `meter` row (a call names
+   * no meter). Absent without `toolGroupBy`.
+   */
+  key?: string | null;
+  server: string;
+  /** Completed calls. */
+  calls: number;
+  /** Of `calls`, those that failed. */
+  failed: number;
+  /** Of `calls`, those whose result carried a usage report. */
+  reported: number;
+}
+
 export interface UsageReport {
   period: { from: string; to: string };
   totals: UsageTotals;
-  /** Tool usage totals by server, meter and unit. Empty when no tool reported any. */
+  /**
+   * Tool usage totals by server, meter and unit, and by the `toolGroupBy`
+   * dimension when one is set. Empty when no tool reported any.
+   */
   tools: ToolUsageTotal[];
+  /** The servers that reported tool usage, by name. See {@link ToolServerSummary}. */
+  servers: ToolServerSummary[];
+  /**
+   * Connector calls by server, and by the `toolGroupBy` dimension when one is
+   * set. Empty when no connector was called.
+   */
+  calls: ToolCallTotal[];
   models: ModelUsage[];
   breakdown: BreakdownEntry[];
   breakdowns: Partial<Record<UsageGroupBy, BreakdownEntry[]>>;
@@ -549,6 +599,8 @@ export interface AggregateUsageOptions {
   filters?: UsageFilters;
   /** Split each `day` row's cost by this dimension. See `BreakdownEntry.stack`. */
   stackBy?: UsageStackBy;
+  /** Split the `tools` rows by this dimension. See `ToolUsageTotal.key`. */
+  toolGroupBy?: UsageToolGroupBy;
 }
 
 export interface UsageFilters {
@@ -574,8 +626,8 @@ function matchesFilters(record: UsageLedgerEntry, filters: UsageFilters): boolea
   }
   if (filters.userId !== undefined && record.userId !== filters.userId) return false;
   if (filters.model !== undefined) {
-    // A tool line names no model, so a model filter leaves it out.
-    if (isToolLedgerLine(record)) return false;
+    // A tool or call line names no model, so a model filter leaves it out.
+    if (!isModelLedgerLine(record)) return false;
     if (record.model !== filters.model && normalizeModel(record.model) !== filters.model) {
       return false;
     }
@@ -734,6 +786,27 @@ function addToStack(bucket: BreakdownAccumulator, key: string, cost: number): vo
 }
 
 /**
+ * The ledger's lines by kind. Model calls, tool reports and connector calls are
+ * different facts: tokens and model cost are summed from model lines only, tool
+ * usage from tool lines only, calls from call lines only.
+ */
+function splitByKind(lines: readonly UsageLedgerEntry[]): {
+  records: LlmCallRecord[];
+  toolLines: ToolUsageLedgerEntry[];
+  callLines: CallLedgerEntry[];
+} {
+  const records: LlmCallRecord[] = [];
+  const toolLines: ToolUsageLedgerEntry[] = [];
+  const callLines: CallLedgerEntry[] = [];
+  for (const line of lines) {
+    if (isToolLedgerLine(line)) toolLines.push(line);
+    else if (isCallLedgerLine(line)) callLines.push(line);
+    else if (isModelLedgerLine(line)) records.push(line);
+  }
+  return { records, toolLines, callLines };
+}
+
+/**
  * Aggregate tenant spend from the durable usage ledger under `workDir`.
  *
  * 1. Read the shards for every month the range spans, dropping out-of-range
@@ -749,19 +822,12 @@ export async function aggregateUsage(
   groupBy: string | string[],
   options: AggregateUsageOptions = {},
 ): Promise<UsageReport> {
-  const { from, to, ownerFilter, filters, stackBy } = options;
+  const { from, to, ownerFilter, filters, stackBy, toolGroupBy } = options;
   const range = resolveDateRange(period, from, to);
   const groupBys = normalizeGroupBys(groupBy);
 
   const lines = await readLedger(workDir, range, ownerFilter, filters);
-  // Model calls and tool reports are different facts: tokens and model cost
-  // are summed from model lines only, tool usage from tool lines only.
-  const records: LlmCallRecord[] = [];
-  const toolLines: ToolUsageLedgerEntry[] = [];
-  for (const line of lines) {
-    if (isToolLedgerLine(line)) toolLines.push(line);
-    else records.push(line);
-  }
+  const { records, toolLines, callLines } = splitByKind(lines);
   // Derive totals
   const totals: UsageTotals = {
     tokens: createTokenBreakdown(),
@@ -819,7 +885,9 @@ export async function aggregateUsage(
     // characters past the cut, so the one consumer that needs to know the rows
     // are partial is the one consumer that would never see it.
     ...(Object.keys(truncatedBreakdowns).length > 0 ? { truncatedBreakdowns } : {}),
-    tools: aggregateToolUsage(toolLines),
+    tools: aggregateToolUsage(toolLines, toolGroupBy),
+    servers: reportingServers(toolLines),
+    calls: aggregateToolCalls(callLines, toolGroupBy),
     models,
     breakdown,
     breakdowns,
@@ -833,12 +901,16 @@ export async function aggregateUsage(
 /**
  * Sum tool lines by (server, meter, unit) and by the currency of their reported
  * cost, then fold each group's unpriced entries into its one priced row, when
- * it has exactly one. See {@link ToolUsageTotal}.
+ * it has exactly one. With `groupBy`, the dimension's value leads every grouping
+ * key and lands on the row as `key`. See {@link ToolUsageTotal}.
  */
-function aggregateToolUsage(lines: readonly ToolUsageLedgerEntry[]): ToolUsageTotal[] {
+function aggregateToolUsage(
+  lines: readonly ToolUsageLedgerEntry[],
+  groupBy: UsageToolGroupBy | undefined,
+): ToolUsageTotal[] {
   const groups = new Map<string, ToolUsageTotal[]>();
-  for (const row of sumToolLines(lines)) {
-    const key = JSON.stringify([row.server, row.meter, row.unit]);
+  for (const row of sumToolLines(lines, groupBy)) {
+    const key = JSON.stringify([row.key ?? null, row.server, row.meter, row.unit]);
     const group = groups.get(key);
     if (group) group.push(row);
     else groups.set(key, [row]);
@@ -846,24 +918,43 @@ function aggregateToolUsage(lines: readonly ToolUsageLedgerEntry[]): ToolUsageTo
   return [...groups.values()].flatMap(mergeUnpriced).sort(byToolRow);
 }
 
-/** One row per (server, meter, unit, reported cost currency), summed exactly. */
-function sumToolLines(lines: readonly ToolUsageLedgerEntry[]): ToolUsageTotal[] {
+/** A tool line's value of a `toolGroupBy` dimension; null for a line with no client. */
+function toolKeyFor(line: ToolUsageLedgerEntry, groupBy: UsageToolGroupBy): string | null {
+  switch (groupBy) {
+    case "server":
+      return line.server;
+    case "meter":
+      return line.meter;
+    case "workspace":
+      return line.workspaceId;
+    case "user":
+      return line.userId;
+    case "client":
+      return line.clientName ?? null;
+    case "origin":
+      return line.origin;
+  }
+}
+
+/** One row per (dimension, server, meter, unit, reported cost currency), summed exactly. */
+function sumToolLines(
+  lines: readonly ToolUsageLedgerEntry[],
+  groupBy: UsageToolGroupBy | undefined,
+): ToolUsageTotal[] {
   const rows = new Map<string, ToolUsageTotal>();
   for (const line of lines) {
-    const currency = line.cost?.unit;
-    const key = JSON.stringify([line.server, line.meter, line.unit, currency ?? null]);
-    let row = rows.get(key);
+    const key = groupBy ? toolKeyFor(line, groupBy) : undefined;
+    const rowKey = JSON.stringify([
+      key ?? null,
+      line.server,
+      line.meter,
+      line.unit,
+      line.cost?.unit ?? null,
+    ]);
+    let row = rows.get(rowKey);
     if (!row) {
-      row = {
-        server: line.server,
-        meter: line.meter,
-        unit: line.unit,
-        quantity: "0",
-        ...(currency ? { cost: { amount: "0", unit: currency } } : {}),
-        entries: 0,
-        unpricedEntries: 0,
-      };
-      rows.set(key, row);
+      row = emptyToolRow(line, groupBy ? { key: key ?? null } : {});
+      rows.set(rowKey, row);
     }
     row.quantity = addDecimal(row.quantity, line.quantity);
     row.entries++;
@@ -871,6 +962,21 @@ function sumToolLines(lines: readonly ToolUsageLedgerEntry[]): ToolUsageTotal[] 
     else row.unpricedEntries++;
   }
   return [...rows.values()];
+}
+
+/** A zero row for `line`'s (server, meter, unit, cost currency), with its key when grouped. */
+function emptyToolRow(line: ToolUsageLedgerEntry, keyed: { key?: string | null }): ToolUsageTotal {
+  const currency = line.cost?.unit;
+  return {
+    ...keyed,
+    server: line.server,
+    meter: line.meter,
+    unit: line.unit,
+    quantity: "0",
+    ...(currency ? { cost: { amount: "0", unit: currency } } : {}),
+    entries: 0,
+    unpricedEntries: 0,
+  };
 }
 
 /**
@@ -893,13 +999,76 @@ function mergeUnpriced(group: ToolUsageTotal[]): ToolUsageTotal[] {
   ];
 }
 
+/** Each server that reported, with its entry count, by name. */
+function reportingServers(lines: readonly ToolUsageLedgerEntry[]): ToolServerSummary[] {
+  const counts = new Map<string, number>();
+  for (const line of lines) counts.set(line.server, (counts.get(line.server) ?? 0) + 1);
+  return [...counts]
+    .map(([server, entries]) => ({ server, entries }))
+    .sort((a, b) => a.server.localeCompare(b.server));
+}
+
+/** A call line's value of a `toolGroupBy` dimension; null where the dimension does not describe a call. */
+function callKeyFor(line: CallLedgerEntry, groupBy: UsageToolGroupBy): string | null {
+  switch (groupBy) {
+    case "server":
+      return line.server;
+    case "meter":
+      return null;
+    case "workspace":
+      return line.workspaceId;
+    case "user":
+      return line.userId;
+    case "client":
+      return line.clientName ?? null;
+    case "origin":
+      return line.origin;
+  }
+}
+
+/** One row per (dimension, server): its calls, failures, and calls that reported. */
+function aggregateToolCalls(
+  lines: readonly CallLedgerEntry[],
+  groupBy: UsageToolGroupBy | undefined,
+): ToolCallTotal[] {
+  const rows = new Map<string, ToolCallTotal>();
+  for (const line of lines) {
+    const key = groupBy ? callKeyFor(line, groupBy) : undefined;
+    const rowKey = JSON.stringify([key ?? null, line.server]);
+    let row = rows.get(rowKey);
+    if (!row) {
+      row = {
+        ...(groupBy ? { key: key ?? null } : {}),
+        server: line.server,
+        calls: 0,
+        failed: 0,
+        reported: 0,
+      };
+      rows.set(rowKey, row);
+    }
+    row.calls++;
+    if (!line.ok) row.failed++;
+    if (line.reported) row.reported++;
+  }
+  return [...rows.values()].sort(
+    (a, b) => compareKeys(a.key, b.key) || a.server.localeCompare(b.server),
+  );
+}
+
+/** By key (a null key last), then server, meter, unit and currency. */
 function byToolRow(a: ToolUsageTotal, b: ToolUsageTotal): number {
   return (
+    compareKeys(a.key, b.key) ||
     a.server.localeCompare(b.server) ||
     a.meter.localeCompare(b.meter) ||
     a.unit.localeCompare(b.unit) ||
     (a.cost?.unit ?? "").localeCompare(b.cost?.unit ?? "")
   );
+}
+
+function compareKeys(a: string | null | undefined, b: string | null | undefined): number {
+  if (a == null || b == null) return a == null ? (b == null ? 0 : 1) : -1;
+  return a.localeCompare(b);
 }
 
 // ---------------------------------------------------------------------------
@@ -947,7 +1116,7 @@ export function ledgerUsageByRun(
 
 /** The model-call lines of `lines`: a run's metering counts model spend only. */
 function modelLines(lines: readonly UsageLedgerEntry[]): LlmCallRecord[] {
-  return lines.filter((line): line is LlmCallRecord => !isToolLedgerLine(line));
+  return lines.filter(isModelLedgerLine);
 }
 
 /** A run's metering with one more line added. */
