@@ -11,6 +11,8 @@
  * no clock (CONTRACT.md §6).
  */
 
+import type { ToolUsageRow } from "./tool-usage.ts";
+
 /** A schedule as a caller writes it, and as it is stored: exactly one form. */
 export type Schedule =
   | { cron: string; timezone: string }
@@ -50,6 +52,8 @@ export interface DefinitionFields {
   outputSchema?: Record<string, unknown>;
   /** Tool calls the host makes as the owner after each run that completes (CONTRACT.md §5.9). */
   deliver?: DeliverTarget[];
+  /** Label keys mapped to the top-level input properties each run's labels are read from. */
+  labels?: Record<string, string>;
 }
 
 /** The most delivery targets a definition names (the contract's bound). */
@@ -224,6 +228,8 @@ export interface RunRecord {
   toolCalls: number;
   costUsd?: number;
   unpricedCalls?: number;
+  /** What its tool calls reported using, as the host summed it (`run_outcome.toolUsage`). */
+  toolUsage?: ToolUsageRow[];
   unrecoveredToolFailures?: string[];
   /** Each tool in `unrecoveredToolFailures`, with why its last failed call failed. */
   toolFailures?: ToolFailure[];
@@ -275,6 +281,8 @@ export interface BatchItem {
   verdict?: "pass" | "fail" | "not_assessed";
   degraded?: true;
   costUsd?: number;
+  /** What its runs' tool calls reported using, summed across its reruns. */
+  toolUsage?: ToolUsageRow[];
   error?: string;
   errorCode?: "exceeds_share";
 }

@@ -5,8 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { mcpAuthRoutes } from "../../../src/api/routes/mcp-auth.ts";
-import type { ApiErrorBody, OAuthInitiateResponse } from "../../../src/api/schemas/responses.ts";
+import type {
+  ApiErrorBody,
+  OAuthClientMetadataDocumentResponse,
+  OAuthInitiateResponse,
+} from "../../../src/api/schemas/responses.ts";
 import type { AppContext, AppEnv } from "../../../src/api/types.ts";
+import { oauthClientIdentity } from "../../../src/brand/index.ts";
 import {
   ConnectorAlreadyConnectedError,
   ConnectorBusyError,
@@ -16,6 +21,7 @@ import type { ConnectorInstance } from "../../../src/connectors/runtime/types.ts
 import { IdentityConnectorStore } from "../../../src/identity/connector-store.ts";
 import { FIRST_PARTY_GRANT, type IdentityProvider } from "../../../src/identity/provider.ts";
 import { DEV_IDENTITY } from "../../../src/identity/providers/dev.ts";
+import { MCP_CLIENT_METADATA_PATH } from "../../../src/oauth/client-metadata.ts";
 import { mintBrowserBinding } from "../../../src/oauth/flow-binding.ts";
 import { log } from "../../../src/observability/log.ts";
 import type { Runtime } from "../../../src/runtime/runtime.ts";
@@ -974,199 +980,6 @@ describe("browser binding: the callback completes only in a browser an initiate 
   });
 });
 
-describe("bouncer mode: state envelope wrap on initiate / unwrap on callback", () => {
-  const BOUNCER_CALLBACK = "https://connect.example.com/v1/mcp-auth/callback";
-  const TID = "tenant-a";
-  const TENANT_KEY_B64 = randomBytes(32).toString("base64");
-
-  const BOUNCER_ENV_VARS = [
-    "NB_OAUTH_BOUNCER_CALLBACK_URL",
-    "NB_OAUTH_BOUNCER_TENANT_KEY",
-    "NB_TENANT_ID",
-    "NB_PLATFORM_HOST",
-  ] as const;
-
-  let savedEnv: Record<string, string | undefined>;
-  let app: Hono<AppEnv>;
-  let lifecycle: StubLifecycle;
-
-  beforeEach(async () => {
-    savedEnv = Object.fromEntries(BOUNCER_ENV_VARS.map((k) => [k, process.env[k]]));
-    process.env.NB_OAUTH_BOUNCER_CALLBACK_URL = BOUNCER_CALLBACK;
-    process.env.NB_OAUTH_BOUNCER_TENANT_KEY = TENANT_KEY_B64;
-    process.env.NB_TENANT_ID = TID;
-    // A real bouncer-mode tenant always carries a public-origin fact too: the
-    // bouncer 302s the callback back to this tenant's `publicOrigin()` (the
-    // return leg). Set it so the callback handler can build the return URL —
-    // without it, `publicOrigin()` fails closed (NB_TENANT_ID set, no host facts).
-    process.env.NB_PLATFORM_HOST = `${TID}.nb.example.com`;
-    const { _resetBouncerModeForTest } = await import("../../../src/oauth/bouncer-config.ts");
-    _resetBouncerModeForTest();
-    lifecycle = makeStubLifecycle();
-    app = makeApp(lifecycle);
-  });
-
-  afterEach(async () => {
-    for (const k of BOUNCER_ENV_VARS) {
-      const v = savedEnv[k];
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
-    }
-    const { _resetBouncerModeForTest } = await import("../../../src/oauth/bouncer-config.ts");
-    _resetBouncerModeForTest();
-    _clearAll();
-  });
-
-  test("initiate wraps state in a v1 envelope and keeps the cookie keyed on inner", async () => {
-    const innerState = "sdk-generated-state-xyz";
-    const authUrl = `https://vendor.test/oauth/authorize?state=${innerState}&client_id=cid`;
-    lifecycle.instances.set(`granola|${WS_ID}`, { oauthScope: "workspace" });
-    lifecycle.authUrls.set(`granola|${WS_ID}|_workspace`, authUrl);
-
-    const res = await app.request(`http://localhost${INITIATE_PATH}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ serverName: "granola" }),
-    });
-
-    expect(res.status).toBe(200);
-    const body = await readJson<OAuthInitiateResponse>(res);
-
-    // The authorizationUrl returned to the client has the wrapped state
-    // in place of the SDK-generated inner state.
-    const parsed = new URL(body.authorizationUrl);
-    const wireState = parsed.searchParams.get("state");
-    expect(wireState).not.toBeNull();
-    expect(wireState).not.toBe(innerState);
-    expect(wireState!.startsWith("v1.")).toBe(true);
-
-    // The browser is bound to the flow keyed on the INNER state, which the
-    // callback recovers by unwrapping the envelope.
-    expectBoundTo(res, innerState);
-  });
-
-  test("an invalid_scope callback's fallback carries the state re-wrapped for the bouncer", async () => {
-    const { signEnvelope, verifyEnvelopeAsTenant } = await import("../../../src/oauth/envelope.ts");
-    const tenantKey = Buffer.from(TENANT_KEY_B64, "base64");
-    const innerState = "inner-state-for-fallback";
-    const wireState = signEnvelope({ tid: TID, inner: innerState, tenantKey });
-    registerFlow(innerState, WS_OWNER, "granola", DEFAULT_FLOW_TTL_MS, {
-      url: `https://vendor.test/authorize?state=${innerState}&scope=mcp`,
-      onUse: () => {},
-    }).catch(() => {});
-
-    const res = await app.request(
-      `http://localhost/v1/mcp-auth/callback?error=invalid_scope&state=${encodeURIComponent(wireState)}`,
-      { headers: { cookie: boundCookie(innerState) } },
-    );
-
-    expect(res.status).toBe(302);
-    const location = new URL(res.headers.get("location") ?? "");
-    expect(location.searchParams.get("scope")).toBe("mcp");
-    const rewrapped = location.searchParams.get("state") ?? "";
-    expect(rewrapped.startsWith("v1.")).toBe(true);
-    expect(verifyEnvelopeAsTenant({ wire: rewrapped, tenantKey, expectedTid: TID }).inner).toBe(
-      innerState,
-    );
-  });
-
-  test("callback unwraps the envelope, applies cookie binding, and resolves the flow", async () => {
-    const { signEnvelope } = await import("../../../src/oauth/envelope.ts");
-    const innerState = "inner-state-for-callback";
-    const wireState = signEnvelope({
-      tid: TID,
-      inner: innerState,
-      tenantKey: Buffer.from(TENANT_KEY_B64, "base64"),
-    });
-
-    const flowPromise = registerFlow(innerState, WS_OWNER, "granola");
-    flowPromise.catch(() => {});
-
-    const cookie = boundCookie(innerState);
-    const res = await app.request(
-      `http://localhost/v1/mcp-auth/callback?code=auth-code-1&state=${encodeURIComponent(wireState)}`,
-      { headers: { cookie } },
-    );
-
-    expect(res.status).toBe(302);
-    await expect(flowPromise).resolves.toEqual({ code: "auth-code-1" });
-  });
-
-  test("callback rejects state that lacks the v1 envelope prefix", async () => {
-    // An attacker bypassing the bouncer to hit our direct hostname sends
-    // a non-wrapped state. Refuse rather than silently fall through.
-    const res = await app.request(
-      "http://localhost/v1/mcp-auth/callback?code=c&state=raw-state-no-envelope",
-    );
-    expect(res.status).toBe(400);
-    const html = await res.text();
-    expect(html).toContain("state envelope missing");
-  });
-
-  test("an unwrapped state logs envelope_missing; a bad envelope logs envelope_invalid + reason", async () => {
-    // Both refuse with the same page on purpose (naming the failed check would
-    // be an oracle), so the log line is the only thing that tells an operator
-    // which of the two happened. (#1244)
-    const warn = spyOn(log, "warn").mockImplementation(() => {});
-    try {
-      await app.request("http://localhost/v1/mcp-auth/callback?code=c&state=raw-state");
-      expect(warn.mock.calls[0][1]).toMatchObject({ outcome: "envelope_missing" });
-
-      warn.mockClear();
-      const { signEnvelope } = await import("../../../src/oauth/envelope.ts");
-      const wireState = signEnvelope({
-        tid: TID,
-        inner: "inner",
-        tenantKey: randomBytes(32),
-      });
-      await app.request(
-        `http://localhost/v1/mcp-auth/callback?code=c&state=${encodeURIComponent(wireState)}`,
-      );
-      expect(warn.mock.calls[0][1]).toMatchObject({ outcome: "envelope_invalid" });
-      expect(warn.mock.calls[0][1]).toHaveProperty("reason");
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
-  test("callback rejects an envelope signed with a different tenant key", async () => {
-    const { signEnvelope } = await import("../../../src/oauth/envelope.ts");
-    const wireState = signEnvelope({
-      tid: TID,
-      inner: "doesnt-matter",
-      tenantKey: randomBytes(32),
-    });
-    const res = await app.request(
-      `http://localhost/v1/mcp-auth/callback?code=c&state=${encodeURIComponent(wireState)}`,
-    );
-    expect(res.status).toBe(400);
-    const html = await res.text();
-    expect(html).toContain("Authorization session invalid");
-  });
-
-  test("callback rejects an envelope minted for a different tid", async () => {
-    const { signEnvelope, deriveTenantKey } = await import("../../../src/oauth/envelope.ts");
-    const otherTid = "tenant-b";
-    const otherKey = deriveTenantKey(randomBytes(32), otherTid);
-    const wireState = signEnvelope({
-      tid: otherTid,
-      inner: "doesnt-matter",
-      tenantKey: otherKey,
-    });
-    const res = await app.request(
-      `http://localhost/v1/mcp-auth/callback?code=c&state=${encodeURIComponent(wireState)}`,
-    );
-    expect(res.status).toBe(400);
-    const html = await res.text();
-    expect(html).toContain("Authorization session invalid");
-  });
-
-  test("mcpAuthCallbackUrl returns the bouncer URL when bouncer mode is enabled", async () => {
-    const { mcpAuthCallbackUrl } = await import("../../../src/api/routes/mcp-auth.ts");
-    expect(mcpAuthCallbackUrl()).toBe(BOUNCER_CALLBACK);
-  });
-});
-
 describe("POST /v1/mcp-auth/initiate-identity", () => {
   let workDir: string;
   let app: Hono<AppEnv>;
@@ -1446,6 +1259,74 @@ describe("GET /v1/mcp-auth/callback — owner-aware redirect", () => {
     // Never a workspace-scoped page for a personal connector.
     expect(location).not.toContain("/w/");
     await expect(flowPromise).resolves.toEqual({ code: "code-1" });
+  });
+});
+
+describe("GET /v1/mcp-auth/client-metadata.json", () => {
+  // Every fact the document's URL and callback are resolved from.
+  const ORIGIN_ENV_VARS = [
+    "NB_TENANT_ID",
+    "NB_PUBLIC_ORIGIN",
+    "NB_PLATFORM_HOST",
+    "NB_CUSTOM_DOMAIN",
+    "NB_CUSTOM_DOMAIN_CANONICAL",
+    "NB_OAUTH_CLIENT_METADATA_DOCUMENT",
+  ] as const;
+  const DOCUMENT_URL = `https://nb.example.com${MCP_CLIENT_METADATA_PATH}`;
+
+  let savedEnv: Record<string, string | undefined>;
+  let app: Hono<AppEnv>;
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ORIGIN_ENV_VARS.map((k) => [k, process.env[k]]));
+    for (const k of ORIGIN_ENV_VARS) delete process.env[k];
+    app = makeApp(makeStubLifecycle());
+  });
+
+  afterEach(() => {
+    for (const k of ORIGIN_ENV_VARS) {
+      const v = savedEnv[k];
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  test("answers the document as cacheable JSON, with no credential", async () => {
+    process.env.NB_PLATFORM_HOST = "nb.example.com";
+
+    const res = await app.request(DOCUMENT_URL);
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toContain("application/json");
+    expect(res.headers.get("Cache-Control")).toBe("public, max-age=300");
+    const identity = oauthClientIdentity();
+    expect(await readJson<OAuthClientMetadataDocumentResponse>(res)).toEqual({
+      client_id: DOCUMENT_URL,
+      client_name: identity.name,
+      ...(identity.clientUri ? { client_uri: identity.clientUri } : {}),
+      ...(identity.logoUri ? { logo_uri: identity.logoUri } : {}),
+      redirect_uris: ["https://nb.example.com/v1/mcp-auth/callback"],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    });
+  });
+
+  test("404 when the operator turns the document off", async () => {
+    process.env.NB_PLATFORM_HOST = "nb.example.com";
+    process.env.NB_OAUTH_CLIENT_METADATA_DOCUMENT = "false";
+
+    const res = await app.request(DOCUMENT_URL);
+
+    expect(res.status).toBe(404);
+  });
+
+  test("404 on an http origin: a client_id URL must be https", async () => {
+    process.env.NB_PUBLIC_ORIGIN = "http://localhost:27246";
+
+    const res = await app.request(`http://localhost:27246${MCP_CLIENT_METADATA_PATH}`);
+
+    expect(res.status).toBe(404);
   });
 });
 

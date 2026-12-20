@@ -1,5 +1,5 @@
-import type { LanguageModelV4Message } from "@ai-sdk/provider";
-import { estimateMessageTokens } from "../engine/token-estimate.ts";
+import type { Message } from "../conversation/message.ts";
+import { estimateMessageTokens } from "./token-estimate.ts";
 
 /**
  * Estimate token count for a message.
@@ -12,14 +12,14 @@ import { estimateMessageTokens } from "../engine/token-estimate.ts";
  * `{"0":n,"1":n,…}`), which caused excessive trimming when images were
  * present even though the provider would charge the image ~1.5K tokens.
  */
-function estimateTokens(msg: LanguageModelV4Message): number {
+function estimateTokens(msg: Message): number {
   return estimateMessageTokens(msg);
 }
 
 /**
  * Check whether a message contains tool-call parts (assistant calling tools).
  */
-function hasToolUse(msg: LanguageModelV4Message): boolean {
+function hasToolUse(msg: Message): boolean {
   if (typeof msg.content === "string") return false;
   return (
     Array.isArray(msg.content) && msg.content.some((b) => "type" in b && b.type === "tool-call")
@@ -29,7 +29,7 @@ function hasToolUse(msg: LanguageModelV4Message): boolean {
 /**
  * Check whether a message contains tool-result parts (tool providing results).
  */
-function hasToolResult(msg: LanguageModelV4Message): boolean {
+function hasToolResult(msg: Message): boolean {
   if (typeof msg.content === "string") return false;
   return (
     Array.isArray(msg.content) && msg.content.some((b) => "type" in b && b.type === "tool-result")
@@ -38,8 +38,7 @@ function hasToolResult(msg: LanguageModelV4Message): boolean {
 
 /**
  * Group messages into atomic units — the units anything that cuts a history
- * has to cut between, whether it drops the middle (windowing, below) or folds
- * the front into a summary (`runtime/mid-turn-compaction.ts`).
+ * has to cut between when it drops the middle (windowing, below).
  *
  * An assistant message with tool-call parts + ALL consecutive following tool
  * messages with tool-result parts form an atomic group that must not be split.
@@ -47,8 +46,8 @@ function hasToolResult(msg: LanguageModelV4Message): boolean {
  * message per tool call (e.g., 4 parallel tool calls → 1 assistant + 4 tool messages).
  * Regular messages are groups of size 1.
  */
-export function groupMessages(messages: LanguageModelV4Message[]): LanguageModelV4Message[][] {
-  const groups: LanguageModelV4Message[][] = [];
+export function groupMessages(messages: Message[]): Message[][] {
+  const groups: Message[][] = [];
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i]!;
@@ -60,7 +59,7 @@ export function groupMessages(messages: LanguageModelV4Message[]): LanguageModel
       hasToolResult(messages[i + 1]!)
     ) {
       // Collect all consecutive tool-result messages that follow this assistant
-      const group: LanguageModelV4Message[] = [msg];
+      const group: Message[] = [msg];
       let j = i + 1;
       while (j < messages.length && messages[j]?.role === "tool" && hasToolResult(messages[j]!)) {
         group.push(messages[j]!);
@@ -90,7 +89,7 @@ export function groupMessages(messages: LanguageModelV4Message[]): LanguageModel
  *     latest assistant message" — is incompatible with prompt caching: the
  *     moment a turn stops being the latest, its reasoning bytes change, which
  *     invalidates the cached prefix from that point. With the rolling
- *     step-anchor (see `model/cache-policy.ts`) that bust lands just behind the
+ *     step-anchor that bust lands just behind the
  *     anchor on EVERY iteration, forcing a full re-write of the growing prefix —
  *     the exact pathology this effort removes. Retained reasoning is written to
  *     cache once and read back cheaply; the strip's savings are dwarfed by the
@@ -102,10 +101,7 @@ export function groupMessages(messages: LanguageModelV4Message[]): LanguageModel
  * ever returns, belongs at a stable compaction boundary (applied once to a
  * frozen prefix), not here per turn.
  */
-export function applyReasoningReplayPolicy(
-  messages: LanguageModelV4Message[],
-  _provider: string,
-): LanguageModelV4Message[] {
+export function applyReasoningReplayPolicy(messages: Message[], _provider: string): Message[] {
   return messages;
 }
 
@@ -124,14 +120,11 @@ export function applyReasoningReplayPolicy(
  * group alone exceed the budget; those messages cannot be removed by a tighter window.
  */
 export interface WindowMessagesResult {
-  messages: LanguageModelV4Message[];
+  messages: Message[];
   mandatoryOverBudget: boolean;
 }
 
-export function windowMessages(
-  messages: LanguageModelV4Message[],
-  maxTokens: number,
-): WindowMessagesResult {
+export function windowMessages(messages: Message[], maxTokens: number): WindowMessagesResult {
   if (messages.length === 0) return { messages, mandatoryOverBudget: false };
 
   const totalTokens = messages.reduce((sum, m) => sum + estimateTokens(m), 0);
@@ -152,7 +145,7 @@ export function windowMessages(
   // orphaned), and the current turn's request (the latest user message after
   // the anchor). Mid-tool-loop, a model that loses its request redoes an older
   // turn, so the request outranks everything but the anchor and the last group.
-  const sum = (ms: LanguageModelV4Message[]) => ms.reduce((t, m) => t + estimateTokens(m), 0);
+  const sum = (ms: Message[]) => ms.reduce((t, m) => t + estimateTokens(m), 0);
   const last = groups.length - 1;
   const lastGroup = groups[last]!;
   const req = groups.findLastIndex((g) => g[0]!.role === "user");
@@ -185,10 +178,10 @@ export function windowMessages(
  * not, so what is kept is a contiguous suffix. `full` reports that one did not fit.
  */
 function fillNewestFirst(
-  groups: LanguageModelV4Message[][],
+  groups: Message[][],
   budget: number,
-): { kept: LanguageModelV4Message[][]; budget: number; full: boolean } {
-  const kept: LanguageModelV4Message[][] = [];
+): { kept: Message[][]; budget: number; full: boolean } {
+  const kept: Message[][] = [];
   let left = budget;
   for (let i = groups.length - 1; i >= 0; i--) {
     const groupTokens = groups[i]!.reduce((t, m) => t + estimateTokens(m), 0);

@@ -8,20 +8,20 @@
  * the run allows and never widens it, so the door stays the only place a run's
  * reach is decided (ADR-0021, ADR-0056).
  *
- * Nothing here names a protocol or a vendor. The native engine, an agent
- * reached over ACP, and a runtime that runs elsewhere are all implementations;
+ * Nothing here names a protocol or a vendor. An agent reached over ACP, and a
+ * runtime that runs elsewhere, are implementations;
  * which one runs a run is installation configuration (`execution` in
  * `nimblebrain.json`), never the task author's or the model's choice.
  */
 
-import type { LanguageModelV4Message } from "@ai-sdk/provider";
+import type { Message } from "../conversation/message.ts";
 import type {
   EngineConfig,
   EngineResult,
   EventSink,
   ToolRouter,
   ToolSchema,
-} from "../engine/types.ts";
+} from "../run/types.ts";
 import type { TokenUsage } from "../usage/types.ts";
 
 /**
@@ -29,13 +29,6 @@ import type { TokenUsage } from "../usage/types.ts";
  * to its limits instead of running it on weaker terms.
  */
 export interface RuntimeCapabilities {
-  /**
-   * The runtime checks every model call against the run's spend accounts
-   * (`EngineConfig.spend`) and its run-wide input cap
-   * (`EngineConfig.maxRunInputTokens`) before it is sent. A run that names
-   * accounts or sets the cap is refused by a runtime without it.
-   */
-  spendGate: boolean;
   /**
    * Which model credential the runtime's agent takes (ADR-0057). `session`:
    * the door mints the turn's credential as the run starts
@@ -65,11 +58,9 @@ export interface RuntimeCapabilities {
    * subscription), which bills its calls elsewhere: the catalog has no rates
    * for the id, so it costs $0 (`costBreakdown`), and a run the agent reports
    * no per-call usage for is not priced at a provider's rates. It holds whether the agent runs a model of its own or the
-   * run's (`modelProvider`). Such a runtime also executes the door's own model
-   * work (a title, a history fold's summary) as runs, because nothing else can
-   * spend that access (`Runtime.completeOnRuntime`); the agent picks the model
-   * for that work. Absent: the runtime calls the run's model, and the door
-   * calls it too.
+   * run's (`modelProvider`). The door's own model work (a title, a history
+   * fold's summary) on such a runtime keeps the model its agent picks for that
+   * work (`src/runtime/aux-run.ts`). Absent: the runtime calls the run's model.
    */
   ownModel?: string;
   /**
@@ -99,16 +90,16 @@ export interface ResolvedRun {
    * that opened this run. The door owns it: it is read back from the
    * conversation log, windowed and compacted before any runtime sees it.
    */
-  messages: LanguageModelV4Message[];
+  messages: Message[];
   /**
    * The tools the model is sent at the start of the run: the surfaced set when
    * the runtime promotes, else the fixed list with `nb__call_tool`.
    */
   tools: ToolSchema[];
   /**
-   * The run's model, limits, thinking and cancellation signal, plus the native
-   * loop's policy (`hooks`, `toolPromotion`, the supervisor, bound skills). A
-   * runtime that runs its own loop reads `model`, `maxIterations`,
+   * The run's model, limits, thinking and cancellation signal, plus its tool
+   * policy (`hooks`, `toolPromotion`, the supervisor, bound skills). A runtime
+   * reads `model`, `maxIterations`,
    * `maxInputTokens`, `maxOutputTokens`, `thinking` and `signal`; of the
    * policy, only what applies at the tool boundary reaches it
    * (`src/execution/tool-projection.ts`).
@@ -129,8 +120,10 @@ export interface ResolvedRun {
   modelCredential?: string;
   /**
    * The door's own model work (a title, a history summary), not a turn: no
-   * tools, one iteration, no conversation (`src/runtime/aux-run.ts`). A
-   * runtime may run it on a cheaper path (a faster model, no tool connection).
+   * tools, one iteration, no conversation, thinking off
+   * (`src/runtime/aux-run.ts`). It never waits for a worker with room: a pool
+   * at capacity fails it at once, and the door falls back. A runtime may run
+   * it on a cheaper path (a faster model, no tool connection).
    */
   internal?: boolean;
 }

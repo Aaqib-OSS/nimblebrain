@@ -3,7 +3,6 @@ import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StaticToolRouter } from "../../../src/adapters/static-router.ts";
-import type { EngineEvent, ToolCall, ToolSchema } from "../../../src/engine/types.ts";
 import { createAcpRuntime } from "../../../src/execution/acp/acp-runtime.ts";
 import { createNimbleBrainAgentDriver } from "../../../src/execution/acp/drivers/nimblebrain-agent.ts";
 import { createHttpConnection } from "../../../src/execution/acp/http-connection.ts";
@@ -11,7 +10,8 @@ import type { ResolvedRun } from "../../../src/execution/types.ts";
 import { DEV_IDENTITY } from "../../../src/identity/providers/dev.ts";
 import { MODEL_GATEWAY_BUDGET_ACCOUNT } from "../../../src/model/gateway-refusal.ts";
 import { publicOrigin } from "../../../src/oauth/public-origin.ts";
-import { RunDeadlineExceededError } from "../../../src/runtime/errors.ts";
+import type { EngineEvent, ToolCall, ToolSchema } from "../../../src/run/types.ts";
+import { BudgetNeedsGrantsError, RunDeadlineExceededError } from "../../../src/runtime/errors.ts";
 import { createRunKey, parseRunKeyRing, type RunKey } from "../../../src/runtime/run-key.ts";
 import { Runtime } from "../../../src/runtime/runtime.ts";
 import { rejectionOf } from "../../helpers/acp/rejection.ts";
@@ -74,7 +74,9 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  worker?.kill("SIGTERM");
+  // Killed, not drained: a title the stalled gateway below never answers holds
+  // a session on the worker until its own bound, which a drain would wait out.
+  worker?.kill("SIGKILL");
   await worker?.exited;
   await keySet?.stop(true);
   await gateway?.close();
@@ -272,9 +274,9 @@ describe("the door, with the worker configured in execution", () => {
     });
     expect(result.response.length).toBeGreaterThan(0);
 
-    // The turn's credential, not the per-call one the first turn's title
-    // (which runs beside it on the native engine) is minted: the turn's lasts
-    // the run's longest allowed duration.
+    // The turn's credential, not the one the first turn's title (an internal
+    // run beside it on the worker) is minted: the turn's lasts the run's
+    // longest allowed duration.
     const decoded = gateway.authorizations.slice(before).map((authorization) => {
       const token = authorization.replace(/^Bearer /, "");
       return JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString());
@@ -292,9 +294,71 @@ describe("the door, with the worker configured in execution", () => {
     expect(claims.exp - claims.iat).toBeLessThanOrEqual(661);
   });
 
-  test("leaves a capped run on the native engine when the gateway does not say it enforces grants", async () => {
-    const { bound } = await runTask(runtime, { maxRunInputTokens: 50_000 });
-    expect(bound).toEqual(["native"]);
+  test("runs the first turn's title on the worker, on a credential naming the turn, bounded by the title's own work", async () => {
+    const before = gateway.requests.length;
+    const result = await runtime.chat({
+      message: "Plan the quarterly review with finance",
+      workspaceId: TEST_WORKSPACE_ID,
+      identity: makeIdentity({ id: "usr_dev", email: "dev@example.com", orgRole: "admin" }),
+    });
+    const isTitle = (i: number) =>
+      JSON.stringify((gateway.requests[i] as { system?: unknown }).system ?? "").includes(
+        "Generate a 3-6 word title",
+      );
+    // The title runs beside the turn and is not awaited: wait for its call.
+    const deadline = Date.now() + 10_000;
+    let titleAt = -1;
+    while (titleAt < 0 && Date.now() < deadline) {
+      for (let i = before; i < gateway.requests.length; i++) if (isTitle(i)) titleAt = i;
+      if (titleAt < 0) await Bun.sleep(25);
+    }
+    expect(titleAt).toBeGreaterThanOrEqual(before);
+
+    const decode = (a: string | null | undefined) =>
+      JSON.parse(
+        Buffer.from(a?.replace(/^Bearer /, "").split(".")[1] ?? "", "base64url").toString(),
+      );
+    const title = decode(gateway.authorizations[titleAt]);
+    const turn = gateway.authorizations
+      .slice(before)
+      .map(decode)
+      .find((c) => c.exp - c.iat >= 600);
+    // The turn's subject, so the gateway counts one turn's cost as one.
+    expect(title.sub).toBe(turn.sub);
+    expect(title).toMatchObject({ aud: "model-gateway", workspace: TEST_WORKSPACE_ID });
+    // No grant: the door's own work is not checked against a run's accounts.
+    expect(title.grant).toBeUndefined();
+    // The title's own bound (45 s) plus the gateway's leeway, not the turn's deadline.
+    expect(title.exp - title.iat).toBeGreaterThanOrEqual(105);
+    expect(title.exp - title.iat).toBeLessThanOrEqual(106);
+    // Thinking off, at the gateway's Anthropic path, from the worker.
+    expect(gateway.paths[titleAt]).toBe("/anthropic/v1/messages");
+    expect((gateway.requests[titleAt] as { thinking?: unknown }).thinking).toBeUndefined();
+    expect(result.conversationId).toBeTruthy();
+  });
+
+  test("refuses a capped run when the gateway does not say it enforces grants", async () => {
+    const refusal = await runTask(runtime, { maxRunInputTokens: 50_000 }).catch((err) => err);
+    expect(refusal).toBeInstanceOf(BudgetNeedsGrantsError);
+    expect((refusal as BudgetNeedsGrantsError).code).toBe("budget_needs_grants");
+  });
+
+  test("offers the providers the gateway says it serves, with no provider config of its own", async () => {
+    const deadline = Date.now() + 5_000;
+    while (runtime.getGatewayProviders()?.served() === undefined && Date.now() < deadline) {
+      await Bun.sleep(10);
+    }
+    expect(runtime.getConfiguredProviders()).toEqual(["anthropic"]);
+    expect(runtime.getProviderConfigs()).toEqual({ anthropic: {} });
+    expect(runtime.isModelPermitted(MODEL)).toBe(true);
+    expect(runtime.isModelPermitted("openai:gpt-5")).toBe(false);
+    // The gateway was asked with a model credential of its own, outside any run.
+    const [listing] = gateway.providerListings;
+    const claims = JSON.parse(
+      Buffer.from(listing?.replace(/^Bearer /, "").split(".")[1] ?? "", "base64url").toString(),
+    );
+    expect(claims).toMatchObject({ aud: "model-gateway", iss: publicOrigin() });
+    expect(claims.sub).toMatch(/^call_/);
   });
 
   test("mints a task run's credential to the run's own duration cap", async () => {
@@ -385,83 +449,6 @@ describe("the door, holding a credentialed chat turn to the installation's longe
     } finally {
       ceiling.mockRestore();
     }
-  });
-});
-
-describe("the native engine, every provider reached through the gateway", () => {
-  const workDir = join(tmpdir(), `nb-native-gateway-${Date.now()}`);
-  let runtime: Runtime;
-
-  beforeAll(async () => {
-    mkdirSync(workDir, { recursive: true });
-    process.env[RUN_KEY_ENV] = ring;
-    runtime = await Runtime.start({
-      identityProvider: devProvider,
-      models: { default: MODEL },
-      logging: { disabled: true },
-      workDir,
-      secrets: { runKeyEnv: RUN_KEY_ENV },
-      execution: { modelGateway: gateway.rootUrl },
-    });
-    await provisionTestWorkspace(runtime);
-  });
-
-  afterAll(async () => {
-    await runtime?.shutdown();
-    delete process.env[RUN_KEY_ENV];
-    rmSync(workDir, { recursive: true, force: true });
-  });
-
-  /** The claims of each credential the gateway saw since `before`. */
-  const claimsSince = (before: number) =>
-    gateway.authorizations.slice(before).map((a) => {
-      const token = a?.replace(/^Bearer /, "") ?? "";
-      return JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString());
-    });
-
-  test("calls the provider at its path on the gateway, with a credential per call and no key", async () => {
-    const turn = async () => {
-      const before = gateway.authorizations.length;
-      const result = await runtime.chat({
-        message: "hello",
-        workspaceId: TEST_WORKSPACE_ID,
-        identity: DEV_IDENTITY,
-      });
-      expect(result.response.length).toBeGreaterThan(0);
-      expect(new Set(gateway.paths.slice(before))).toEqual(new Set(["/anthropic/v1/messages"]));
-      expect(new Set(gateway.apiKeys.slice(before))).toEqual(new Set([null]));
-      return claimsSince(before);
-    };
-    const firstTurn = await turn();
-    expect(firstTurn[0]).toMatchObject({
-      iss: publicOrigin(),
-      aud: "model-gateway",
-      workspace: TEST_WORKSPACE_ID,
-    });
-    // The subject is the turn's run, so the gateway budgets per turn. (A
-    // conversation's title is written after its first turn, inside it, so the
-    // second turn's window may also hold a call charged to the first.)
-    const firstSubjects = new Set(firstTurn.map((c) => c.sub));
-    const secondTurn = await turn();
-    expect(secondTurn.some((c) => !firstSubjects.has(c.sub))).toBe(true);
-  });
-
-  test("offers the providers the gateway says it serves, with no provider config of its own", async () => {
-    const deadline = Date.now() + 5_000;
-    while (runtime.getGatewayProviders()?.served() === undefined && Date.now() < deadline) {
-      await Bun.sleep(10);
-    }
-    expect(runtime.getConfiguredProviders()).toEqual(["anthropic"]);
-    expect(runtime.getProviderConfigs()).toEqual({ anthropic: {} });
-    expect(runtime.isModelPermitted(MODEL)).toBe(true);
-    expect(runtime.isModelPermitted("openai:gpt-5")).toBe(false);
-    // The gateway was asked with a model credential of its own, like any call outside a run.
-    const [listing] = gateway.providerListings;
-    const claims = JSON.parse(
-      Buffer.from(listing?.replace(/^Bearer /, "").split(".")[1] ?? "", "base64url").toString(),
-    );
-    expect(claims).toMatchObject({ aud: "model-gateway", iss: publicOrigin() });
-    expect(claims.sub).toMatch(/^call_/);
   });
 });
 

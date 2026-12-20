@@ -34,12 +34,13 @@ import { removeManifest, turnOnManifest } from "../../packages/tasks/ui/src/lib/
 import type { TaskDetail } from "../../packages/tasks/ui/src/types.ts";
 import { RESOURCE_SOURCE_META_KEY } from "../../src/api/mcp-server.ts";
 import { type ServerHandle, startServer } from "../../src/api/server.ts";
-import { textContent } from "../../src/engine/content-helpers.ts";
 import { DEV_IDENTITY } from "../../src/identity/providers/dev.ts";
+import { textContent } from "../../src/run/content-helpers.ts";
 import { runWithRequestContext } from "../../src/runtime/request-context.ts";
 import { Runtime } from "../../src/runtime/runtime.ts";
 import type { RuntimeConfig } from "../../src/runtime/types.ts";
 import { McpSource } from "../../src/tools/mcp-source.ts";
+import { onScriptedAgent } from "../helpers/acp/scripted-model-agent.ts";
 import { devProvider } from "../helpers/dev-provider.ts";
 import { makeInProcessSource } from "../helpers/in-process-source.ts";
 import { newMcpClient } from "../helpers/mcp-client.ts";
@@ -151,7 +152,7 @@ const model = createMockModel((options: LanguageModelV4CallOptions) => {
 function config(): RuntimeConfig {
   return {
     identityProvider: devProvider,
-    languageModel: model,
+    ...onScriptedAgent(model),
     logging: { disabled: true },
     workDir: testDir,
   };

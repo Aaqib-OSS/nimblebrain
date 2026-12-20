@@ -14,16 +14,16 @@ import { join } from "node:path";
 import type { CatalogListing } from "../../src/connectors/catalog/types.ts";
 import type { ConnectorsConfig } from "../../src/connectors/providers/config.ts";
 import { resolveStaticOAuthClient } from "../../src/connectors/runtime/oauth-static-client.ts";
-import type { ToolResult } from "../../src/engine/types.ts";
 import { IdentityConnectorStore } from "../../src/identity/connector-store.ts";
 import type { UserIdentity } from "../../src/identity/provider.ts";
 import type { PluginsListOutput } from "../../src/platform/schemas/plugins.ts";
+import type { ToolResult } from "../../src/run/types.ts";
 import { Runtime } from "../../src/runtime/runtime.ts";
 import { createManageConnectorsTool } from "../../src/tools/connector-tools.ts";
 import { McpOAuthRecords } from "../../src/tools/mcp-oauth-records.ts";
+import { onScriptedAgent } from "../helpers/acp/scripted-model-agent.ts";
 import { listingBytes } from "../helpers/ai-catalog.ts";
 import { devProvider } from "../helpers/dev-provider.ts";
-import { createEchoModel } from "../helpers/echo-model.ts";
 import {
   artifactEntry,
   bareConnectorEntry,
@@ -116,7 +116,7 @@ async function boot(
 }> {
   const rt = await Runtime.start({
     identityProvider: devProvider,
-    languageModel: createEchoModel(),
+    ...onScriptedAgent(),
     logging: { disabled: true },
     workDir,
     catalogs,
@@ -793,7 +793,7 @@ describe("plugin install", () => {
     runtime = null;
     const restarted = await Runtime.start({
       identityProvider: devProvider,
-      languageModel: createEchoModel(),
+      ...onScriptedAgent(),
       logging: { disabled: true },
       workDir,
       catalogs: [{ source: listingPath, policy: "available", name: "test" }],
@@ -985,7 +985,7 @@ describe("plugin install", () => {
     await rt.shutdown();
     const restarted = await Runtime.start({
       identityProvider: devProvider,
-      languageModel: createEchoModel(),
+      ...onScriptedAgent(),
       logging: { disabled: true },
       workDir,
       catalogs: [{ source: other, policy: "available", name: "other" }],

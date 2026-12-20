@@ -1,8 +1,8 @@
 /**
  * `secrets.runKeyEnv` names the variable the run key is read from at boot: the
  * named variable is the only source, a stored copy is ignored, and a named
- * variable that holds nothing refuses the start. A model gateway with no run key
- * refuses the start too.
+ * variable that holds nothing refuses the start. With none named, a model
+ * gateway is reached with the run key the boot makes.
  */
 
 import { afterEach, expect, test } from "bun:test";
@@ -11,8 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RUN_KEY_CREDENTIAL } from "../../src/runtime/run-key.ts";
 import { Runtime } from "../../src/runtime/runtime.ts";
+import { onScriptedAgent } from "../helpers/acp/scripted-model-agent.ts";
 import { devProvider } from "../helpers/dev-provider.ts";
-import { createEchoModel } from "../helpers/echo-model.ts";
 import { runKeyJwk, runKeyRingValue } from "../helpers/run-key.ts";
 
 const ENV_NAME = "NB_TEST_RUN_KEY";
@@ -39,7 +39,7 @@ function workDir(stored?: string): string {
 async function boot(dir: string, runKeyEnv?: string): Promise<Runtime> {
   const runtime = await Runtime.start({
     identityProvider: devProvider,
-    languageModel: createEchoModel(),
+    ...onScriptedAgent(),
     logging: { disabled: true },
     workDir: dir,
     ...(runKeyEnv ? { secrets: { runKeyEnv } } : {}),
@@ -83,12 +83,15 @@ test("with no variable named, the stored run key is used as before", async () =>
   ).toEqual(["run-store"]);
 });
 
-test("a model gateway without the run key refuses the start, with no external runtime", async () => {
-  const start = Runtime.start({
+test("a model gateway with no run key named is asked with the one the boot makes", async () => {
+  const runtime = await Runtime.start({
     identityProvider: devProvider,
+    ...onScriptedAgent(),
     logging: { disabled: true },
     workDir: workDir(),
-    execution: { modelGateway: "http://gateway.test" },
+    execution: { ...onScriptedAgent().execution, modelGateway: "http://gateway.test" },
   });
-  await expect(start).rejects.toThrow(/execution\.modelGateway needs the installation's run key/);
+  runtimes.push(runtime);
+  expect(runtime.getRunKey()).not.toBeNull();
+  expect(runtime.getGatewayProviders()).not.toBeNull();
 });

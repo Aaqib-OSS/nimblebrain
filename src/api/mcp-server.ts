@@ -58,12 +58,6 @@ import {
 import { z } from "zod";
 import { isToolEnabled, isToolVisibleToRole, type ResolvedFeatures } from "../config/features.ts";
 import type { CatalogOwner } from "../connectors/catalog/binding.ts";
-import {
-  isAgentCallable,
-  isAppCallable,
-  isModelVisible,
-  type ToolResult,
-} from "../engine/types.ts";
 import { humanSize } from "../files/human-size.ts";
 import { FILE_URI_SCHEME, FILE_URI_TEMPLATE } from "../files/uri.ts";
 import type { TokenGrant, UserIdentity } from "../identity/provider.ts";
@@ -79,6 +73,7 @@ import {
 } from "../orchestrator/index.ts";
 import { assertToolAllowed } from "../permissions/assert-tool-allowed.ts";
 import { wrapContained } from "../prompt/containment.ts";
+import { isAgentCallable, isAppCallable, isModelVisible, type ToolResult } from "../run/types.ts";
 import {
   type RequestContext,
   runForNoOne,
@@ -90,6 +85,7 @@ import {
   SKILLS_EXTENSION_ID,
   type SkillEntry,
 } from "../skills/skills-extension.ts";
+import { isHostDocumentSource } from "../tools/host-document-sources.ts";
 import { IDENTITY_SOURCES, isPersonalConnectorName } from "../tools/identity-sources.ts";
 import { McpSource } from "../tools/mcp-source.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
@@ -223,11 +219,19 @@ export class McpServerHost {
       if (oldest !== undefined) this.usageRecordedTasks.delete(oldest);
     }
     const clientName = usage.scoped ? undefined : clientNameOf(usage.meta);
-    recordToolUsage(`${usage.source}__${usage.toolName ?? "unknown"}`, usage.items, {
-      userId: requestCtx.identity?.id ?? null,
-      workspaceId: requestCtx.workspaceId,
-      ...(clientName ? { clientName } : {}),
-    });
+    const lifecycle = this.runtime?.getLifecycle();
+    recordToolUsage(
+      `${usage.source}__${usage.toolName ?? "unknown"}`,
+      usage.items,
+      {
+        userId: requestCtx.identity?.id ?? null,
+        workspaceId: requestCtx.workspaceId,
+        ...(clientName ? { clientName } : {}),
+      },
+      lifecycle
+        ? (owner, serverName) => lifecycle.connectorCatalogId(owner, serverName)
+        : undefined,
+    );
   }
 
   /**
@@ -1846,10 +1850,13 @@ function mcpClientOf(src: unknown): ReturnType<McpSource["getClient"]> | null {
 /**
  * Append one MCP source's resources to `out`. Non-MCP and clientless sources are
  * skipped; per-source errors are swallowed so one bad source doesn't kill the
- * listing.
+ * listing. A host document source is skipped too: it holds a document the
+ * shell mounts, not a resource of the workspace, so a listing that names no
+ * source leaves it out.
  */
 async function collectSourceResources(src: unknown, out: Resource[]): Promise<void> {
   if (!(src instanceof McpSource)) return;
+  if (isHostDocumentSource(src.name)) return;
   const client = src.getClient();
   if (!client) return;
   try {

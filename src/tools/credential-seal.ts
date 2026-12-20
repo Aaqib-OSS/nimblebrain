@@ -1,5 +1,8 @@
 import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { isUniformByte } from "../oauth/envelope.ts";
+import type { CredentialSealFailure } from "../run/event-fields.ts";
+
+export type { CredentialSealFailure } from "../run/event-fields.ts";
 
 /**
  * The codec that turns a secret into a line of ciphertext, and back.
@@ -9,12 +12,11 @@ import { isUniformByte } from "../oauth/envelope.ts";
  * the sealing `file` backend wires it to `get`/`put`, and the boot sweep uses
  * the same two functions to re-wrap what is already on disk.
  *
- * **This is the first AEAD in the runtime and the first in-process key
- * derivation.** `src/oauth/envelope.ts` looks adjacent and is not: it is a
- * signed envelope (HMAC over a base64url payload), and the one `hkdfSync` in
- * `src/` is router-side. So this is a new security-critical construction to own
- * forever rather than a reuse of an existing one, and it is written to be read
- * that way — every choice below has its reason next to it.
+ * **This is the runtime's only AEAD and only in-process key derivation.**
+ * `src/oauth/envelope.ts` looks adjacent and is not: it is a signed envelope
+ * (HMAC over a base64url payload) with no key derivation. So this is a
+ * security-critical construction of its own rather than a reuse of an existing
+ * one, and it is written to be read that way — every choice below has its reason next to it.
  *
  * ## The wire format
  *
@@ -93,11 +95,7 @@ export function isSealedValue(raw: string): boolean {
  */
 const SEALED_VALUE_RE = /^NBS1\.[0-9a-f]{16}\.[\w-]+\.[\w-]+\.[\w-]+$/;
 
-/** Why an open failed. The backend turns this into an audit event and an error. */
-export type CredentialSealFailure =
-  | "malformed" // does not match the grammar at all
-  | "unknown_kid" // sealed under a key this ring does not hold
-  | "auth_failed"; // right key, wrong bytes — tampering, or a truncated write
+// right key, wrong bytes — tampering, or a truncated write
 
 export class CredentialSealError extends Error {
   constructor(

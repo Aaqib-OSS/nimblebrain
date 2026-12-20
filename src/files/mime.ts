@@ -19,6 +19,7 @@ export function bareType(mimeType: string): string {
 export const DEFAULT_ALLOWED_TYPES: readonly string[] = [
   "text/plain",
   "text/csv",
+  "text/tab-separated-values",
   "text/markdown",
   "text/html",
   "text/xml",
@@ -52,6 +53,12 @@ export function isAllowedType(mimeType: string, allowed: readonly string[]): boo
 /** The type the host sends for a body whose sender named none. */
 export const GENERIC_BINARY = "application/octet-stream";
 
+/**
+ * A legacy Excel workbook's type, and the one a browser on Windows gives a `.csv` when Excel is
+ * installed: there the type is the one registered for the extension, by the program that opens it.
+ */
+export const LEGACY_EXCEL_TYPE = "application/vnd.ms-excel";
+
 const TEXT_MIMES = new Set([
   "text/plain",
   "text/csv",
@@ -81,6 +88,18 @@ export const REHYDRATABLE_IMAGE_TYPES: ReadonlySet<string> = new Set([
   "image/gif",
   "image/webp",
 ]);
+
+/** The types whose text is a table, one row a line: a CSV, a TSV, a workbook's sheet. */
+const TABLE_TYPES: ReadonlySet<string> = new Set([
+  "text/csv",
+  "text/tab-separated-values",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+]);
+
+/** Whether a file of this type reads as a table. */
+export function isTableType(mimeType: string): boolean {
+  return TABLE_TYPES.has(bareType(mimeType));
+}
 
 /** Every image type the host knows. */
 export const IMAGE_TYPES: ReadonlySet<string> = new Set([

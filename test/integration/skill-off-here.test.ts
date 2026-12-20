@@ -10,12 +10,13 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LanguageModelV4 } from "@ai-sdk/provider";
-import { extractText } from "../../src/engine/content-helpers.ts";
 import { DEV_IDENTITY } from "../../src/identity/providers/dev.ts";
 import { skillsOffIn } from "../../src/identity/skills-off-store.ts";
 import type { SkillsListOutput, SkillsSetHereOutput } from "../../src/platform/schemas/skills.ts";
+import { extractText } from "../../src/run/content-helpers.ts";
 import { runWithRequestContext } from "../../src/runtime/request-context.ts";
 import { Runtime } from "../../src/runtime/runtime.ts";
+import { onScriptedAgent } from "../helpers/acp/scripted-model-agent.ts";
 import { devProvider } from "../helpers/dev-provider.ts";
 import { createMockModel } from "../helpers/mock-model.ts";
 import { provisionTestWorkspace, TEST_WORKSPACE_ID } from "../helpers/test-workspace.ts";
@@ -70,7 +71,7 @@ const devSkillPath = (name: string) => join(userDir(DEV_IDENTITY.id), `${name}.m
 async function startRuntime(): Promise<Runtime> {
   const rt = await Runtime.start({
     identityProvider: devProvider,
-    languageModel: createCapturingModel(),
+    ...onScriptedAgent(createCapturingModel()),
     logging: { disabled: true },
     workDir: testDir,
     telemetry: { enabled: false },

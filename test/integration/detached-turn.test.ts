@@ -5,13 +5,13 @@ import { join } from "node:path";
 import type { ChatResponse } from "../../src/api/schemas/responses.ts";
 import { conversationKey } from "../../src/conversation/contract-store.ts";
 import { DEV_IDENTITY } from "../../src/identity/providers/dev.ts";
-import { ModelAuthError } from "../../src/model/model-auth.ts";
+import { providerEndpoints } from "../../src/model/registry.ts";
 import { ConversationNotFoundError, RunInProgressError } from "../../src/runtime/errors.ts";
 import type { BufferedRunEvent, RunStatus } from "../../src/runtime/run-bus.ts";
 import { Runtime } from "../../src/runtime/runtime.ts";
+import { onScriptedAgent } from "../helpers/acp/scripted-model-agent.ts";
 import { ownerConversationsDir } from "../helpers/conversation-store.ts";
 import { devProvider } from "../helpers/dev-provider.ts";
-import { createEchoModel } from "../helpers/echo-model.ts";
 import { createMockModel } from "../helpers/mock-model.ts";
 import { provisionTestWorkspace, TEST_WORKSPACE_ID } from "../helpers/test-workspace.ts";
 
@@ -25,7 +25,7 @@ beforeAll(async () => {
   mkdirSync(testDir, { recursive: true });
   runtime = await Runtime.start({
     identityProvider: devProvider,
-    languageModel: createEchoModel(),
+    ...onScriptedAgent(),
     logging: { disabled: true },
     workDir: testDir,
   });
@@ -312,10 +312,12 @@ describe("cancel delivers a terminal frame to live viewers (Stop button)", () =>
     mkdirSync(dir, { recursive: true });
     rt = await Runtime.start({
       identityProvider: devProvider,
-      languageModel: createMockModel(async () => {
-        await gate;
-        return { content: [{ type: "text", text: "unreached" }] };
-      }),
+      ...onScriptedAgent(
+        createMockModel(async () => {
+          await gate;
+          return { content: [{ type: "text", text: "unreached" }] };
+        }),
+      ),
       logging: { disabled: true },
       workDir: dir,
     });
@@ -383,11 +385,27 @@ describe("a missing or rejected model key ends the turn with a structured error 
 
   beforeAll(async () => {
     mkdirSync(dir, { recursive: true });
+    // The agent calls the installation's own anthropic provider with the key
+    // the runtime routed to it, and the provider answers 401.
     rt = await Runtime.start({
       identityProvider: devProvider,
-      languageModel: createMockModel(() => {
-        throw new ModelAuthError("anthropic");
-      }),
+      providers: { anthropic: { apiKey: "sk-ant-rejected" } },
+      ...onScriptedAgent(
+        createMockModel(() => {
+          throw Object.assign(new Error("invalid x-api-key"), { statusCode: 401 });
+        }),
+        {
+          providers: {
+            list: ["anthropic"],
+            access: {
+              providerEndpoints: providerEndpoints(
+                { providers: { anthropic: { apiKey: "sk-ant-rejected" } } },
+                {},
+              ),
+            },
+          },
+        },
+      ),
       logging: { disabled: true },
       workDir: dir,
     });
@@ -426,8 +444,12 @@ describe("a runtime with no model provider configured", () => {
     prevKey = process.env.ANTHROPIC_API_KEY;
     process.env.ANTHROPIC_API_KEY = "sk-ant-stray";
     mkdirSync(dir, { recursive: true });
+    // The worker is routed the installation's providers, of which there are none.
     rt = await Runtime.start({
       identityProvider: devProvider,
+      ...onScriptedAgent(undefined, {
+        providers: { list: ["anthropic", "openai"], access: { providerEndpoints: {} } },
+      }),
       logging: { disabled: true },
       workDir: dir,
     });
@@ -484,11 +506,13 @@ describe("shutdown aborts in-flight detached turns (RunBus teardown)", () => {
 
     const rt = await Runtime.start({
       identityProvider: devProvider,
-      languageModel: createMockModel(async (options) => {
-        capturedSignal = options.abortSignal;
-        await gate;
-        return { content: [{ type: "text", text: "unreached" }] };
-      }),
+      ...onScriptedAgent(
+        createMockModel(async (options) => {
+          capturedSignal = options.abortSignal;
+          await gate;
+          return { content: [{ type: "text", text: "unreached" }] };
+        }),
+      ),
       logging: { disabled: true },
       workDir: dir,
     });

@@ -2,14 +2,14 @@ import { NoopEventSink } from "../adapters/noop-events.ts";
 import { browseCatalog } from "../catalogs/browse.ts";
 import { isToolEnabled, type ResolvedFeatures } from "../config/features.ts";
 import type { CatalogListing } from "../connectors/catalog/types.ts";
-import { SEARCH_GUIDANCE, searchedInstructions, searchedRead } from "../engine/call-tool.ts";
-import { textContent } from "../engine/content-helpers.ts";
-import type { EventSink, ToolPromotionControls, ToolResult, ToolSchema } from "../engine/types.ts";
-import { isModelVisible, NON_ADVANCING_META_KEY } from "../engine/types.ts";
+import { SEARCH_GUIDANCE, searchedInstructions, searchedRead } from "../execution/call-tool.ts";
 import { ORG_ADMIN_ROLES } from "../identity/types.ts";
 import { MAX_TOOL_RESULT_CHARS } from "../limits.ts";
 import { log } from "../observability/log.ts";
 import { createUseSkillToolDef } from "../platform/skills/source.ts";
+import { textContent } from "../run/content-helpers.ts";
+import type { EventSink, ToolPromotionControls, ToolResult, ToolSchema } from "../run/types.ts";
+import { isModelVisible, NON_ADVANCING_META_KEY } from "../run/types.ts";
 import { getRequestContext } from "../runtime/request-context.ts";
 import type { Runtime } from "../runtime/runtime.ts";
 import { formatJobs, reportJobs } from "../scheduling/report.ts";
@@ -18,6 +18,7 @@ import { approxTokens } from "../skills/tokens.ts";
 import type { Skill } from "../skills/types.ts";
 import { createManageConnectorsTool, type ManageConnectorsContext } from "./connector-tools.ts";
 import { createCoreToolDefs } from "./core-source.ts";
+import { isHostDocumentSource } from "./host-document-sources.ts";
 import { defineInProcessApp, type InProcessTool, READ_ONLY } from "./in-process-app.ts";
 import { createManageToolsToolDefs } from "./manage-tools.ts";
 import { McpSource } from "./mcp-source.ts";
@@ -469,6 +470,8 @@ async function buildConnectorStatusEntry(
   query: string | null,
 ): Promise<string | null> {
   const serverName = source.name;
+  // A host document source is not an app: it is never listed, by name or not.
+  if (isHostDocumentSource(serverName)) return null;
   if (!query && !(source instanceof McpSource)) return null;
   if (query && !serverName.toLowerCase().includes(query)) return null;
 
@@ -720,7 +723,7 @@ async function handleOverviewStatus(
 
   // App count
   const sources = getRegistry().getSources();
-  const appSources = sources.filter((s) => s instanceof McpSource);
+  const appSources = sources.filter((s) => s instanceof McpSource && !isHostDocumentSource(s.name));
   const platformSources = sources.filter((s) => !(s instanceof McpSource) && s.name !== "nb");
   if (appSources.length > 0 || platformSources.length > 0) {
     const healthy = appSources.filter((s) => (s as McpSource).isAlive()).length;
@@ -948,10 +951,11 @@ async function searchTools(
 }
 
 /**
- * How to call a match, told for the loop the search runs in. The native engine
- * installs its promotion controls on the request context for the length of its
- * run (`EngineConfig.toolPromotion`), and only there can `nb__manage_tools`
- * promote. A run on an external runtime calls it through the call tool. Outside
+ * How to call a match, told for the loop the search runs in. A runtime that
+ * promotes tools (`promotesTools`) installs its promotion controls on the
+ * request context for the length of its run (`EngineConfig.toolPromotion`), and
+ * only there can `nb__manage_tools` promote. A run on any other runtime calls
+ * it through the call tool. Outside
  * both (a client outside a run) a match is called directly.
  */
 function callGuidance(): string {

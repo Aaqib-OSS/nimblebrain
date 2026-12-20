@@ -717,6 +717,17 @@ interface Outcome {
   extra?: Obj;
 }
 
+/** One row of an outcome's tool usage, within the usage report schema's bounds. */
+const TOOL_USAGE_ROW: Obj = {
+  server: "acme-search",
+  meter: "search.request",
+  unit: "request",
+  quantity: "3",
+  cost: { amount: "0.0042", unit: "USD" },
+  entries: 3,
+  unpricedEntries: 0,
+};
+
 /** A `run_outcome`, every instant from the fake clock. */
 function outcome(o: Outcome): Obj {
   return {
@@ -1425,6 +1436,94 @@ async function definitionCases(c: FullCtx): Promise<void> {
   });
 }
 
+// ── Run labels ───────────────────────────────────────────────────────────
+
+/**
+ * A definition maps label keys to top-level input properties, checked when it is saved; each
+ * run's work spec carries `task`, `batch` for a batch's run, and each mapped property its input
+ * gives (CONTRACT.md §4, §7).
+ */
+async function labelCases(c: FullCtx): Promise<void> {
+  const { h, audit } = c;
+  const { host, person } = scenario(c, "labels");
+  const id = { type: "string", minLength: 1, maxLength: 64 };
+  const inputSchema = {
+    type: "object",
+    properties: { leadId: id, campaignId: id, note: { type: "string" } },
+    required: ["leadId"],
+  };
+  const labels = { lead: "leadId", campaign: "campaignId" };
+  let taskId = "";
+  await h.run("a definition's label mapping is checked when it is saved", async () => {
+    const refused = (manifest: Obj) => ({
+      manifest: {
+        name: taskName(audit, "refused labels"),
+        allowedTools: ["*"],
+        inputSchema,
+        ...manifest,
+      },
+      body: "x",
+    });
+    const seven = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`k${i}`, "leadId"]));
+    for (const [what, manifest] of [
+      ["a key the run labels' key rule refuses", { labels: { Lead: "leadId" } }],
+      ["the automatic key task", { labels: { task: "leadId" } }],
+      ["the automatic key batch", { labels: { batch: "leadId" } }],
+      ["a property inputSchema does not have", { labels: { lead: "missing" } }],
+      ["a property not bounded to a short non-empty string", { labels: { note: "note" } }],
+      ["more keys than leave room for task and batch", { labels: seven }],
+      ["no inputSchema", { labels, inputSchema: undefined }],
+    ] as const) {
+      const args = refused(manifest);
+      if ((args.manifest as Obj).inputSchema === undefined)
+        delete (args.manifest as Obj).inputSchema;
+      expectPublicError(await person.call("create", args), "invalid_input", what);
+    }
+    taskId = await createTask(
+      person,
+      { name: taskName(audit, "labelled"), inputSchema, labels },
+      "x",
+    );
+    expectPublicError(
+      await person.call("update", { taskId, manifest: { inputSchema: null } }),
+      "invalid_input",
+      "an update leaving the mapping without its properties",
+    );
+  });
+  await h.run(
+    "a run's work carries task and each mapped property its input gives, never another",
+    async () => {
+      const t = CLOCK_START;
+      const { occ, runId } = await requestRun(host, person, taskId, t, {
+        input: { leadId: "lead-7", note: "not a label" },
+      });
+      const answer = await beginRun(host, occ, 1, t);
+      eq(obj(answer.work, "work").labels, { task: taskId, lead: "lead-7" }, "work.labels");
+      await host.end(runId, 1, outcome({ start: t }));
+    },
+  );
+  await h.run("a batch's run carries batch too", async () => {
+    const t = CLOCK_START + HOUR;
+    let out: Obj = {};
+    const made = await occurrencesOf(host, t, async () => {
+      out = await okCall(person, "run_batch", {
+        taskId,
+        items: [{ leadId: "lead-1", campaignId: "spring" }],
+        concurrency: 1,
+      });
+    });
+    assert(made.length === 1, `the batch listed ${made.length} runs, want 1`);
+    const batchId = str(obj(out.batch, "batch").id, "batch.id");
+    const answer = await beginRun(host, made[0] as Occurrence, 1, t);
+    eq(
+      obj(answer.work, "work").labels,
+      { task: taskId, batch: batchId, lead: "lead-1", campaign: "spring" },
+      "work.labels",
+    );
+    await host.end(String(answer.runId), 1, outcome({ start: t }));
+  });
+}
+
 // ── Delivery ─────────────────────────────────────────────────────────────
 
 async function deliveryCases(c: FullCtx): Promise<void> {
@@ -1919,6 +2018,9 @@ async function outcomeValidationCase(c: FullCtx, host: Host, person: Conn): Prom
       outcome({ start: t, extra: { spendStop: "exhausted" } }),
       outcome({ start: t, stop: "timeout", extra: { wrapUpLimit: "max_iterations" } }),
       { ...outcome({ start: t }), surprise: 1 },
+      outcome({ start: t, extra: { toolUsage: Array.from({ length: 65 }, () => TOOL_USAGE_ROW) } }),
+      outcome({ start: t, extra: { toolUsage: [{ ...TOOL_USAGE_ROW, quantity: "1e3" }] } }),
+      outcome({ start: t, extra: { toolUsage: [{ ...TOOL_USAGE_ROW, unit: "credit" }] } }),
     ];
     for (const o of bad) {
       const r = await host.conn.call("end_run", { runId, token: 1, outcome: o });
@@ -2047,6 +2149,26 @@ async function runOutcomeCases(
       }),
     );
     assert((await execution(person, runId)) !== "running", "the run did not end");
+  });
+  await h.run("an outcome's tool usage reads back on the run in run_result and runs", async () => {
+    const start = t + 3 * MINUTE;
+    const { runId, occ } = await requestRun(host, person, taskId, start);
+    await beginRun(host, occ, 1, start);
+    const { cost: _, ...unpriced } = TOOL_USAGE_ROW;
+    const rows = [
+      TOOL_USAGE_ROW,
+      { ...unpriced, meter: "page.render", unit: "page", unpricedEntries: 3 },
+    ];
+    await host.end(
+      runId,
+      1,
+      outcome({ start, output: "used", cost: 0.02, extra: { toolUsage: rows } }),
+    );
+    const read = obj((await runResult(person, runId)).run, "run");
+    eq(read.toolUsage, rows, "run_result's run.toolUsage");
+    eq(read.costUsd, 0.02, "run_result's run.costUsd");
+    const listed = list((await okCall(person, "runs", { taskId, limit: 10 })).runs, "runs");
+    eq(listed.find((r) => r.id === runId)?.toolUsage, rows, "runs' toolUsage");
   });
 }
 
@@ -2317,6 +2439,7 @@ async function batchCases(c: FullCtx): Promise<void> {
   const taskId = await createTask(person, { name: taskName(audit, "batch"), inputSchema }, "each");
   await batchValidationCases(c, person, taskId);
   let batchId = "";
+  let firstBatchRun = "";
   await h.run(
     "concurrency bounds the batch's runs, and its budget is a spend account",
     async () => {
@@ -2346,7 +2469,12 @@ async function batchCases(c: FullCtx): Promise<void> {
       );
       assert(Number(usd.sharedBy ?? 1) >= 1, "sharedBy");
       eq((await host.dueAll(t, t + DAY)).occurrences, [], "occurrences while one runs");
-      await host.end(String(answer.runId), 1, outcome({ start: t, output: "done", cost: 0.4 }));
+      firstBatchRun = String(answer.runId);
+      await host.end(
+        firstBatchRun,
+        1,
+        outcome({ start: t, output: "done", cost: 0.4, extra: { toolUsage: [TOOL_USAGE_ROW] } }),
+      );
       const [next] = (await host.dueAll(t + MINUTE, t + DAY)).occurrences;
       assert(next, "no next item");
       const nextWork = obj((await beginRun(host, next, 1, t + MINUTE)).work, "work");
@@ -2382,6 +2510,13 @@ async function batchCases(c: FullCtx): Promise<void> {
       batches.some((b) => b.id === batchId),
       "not listed",
     );
+  });
+  await h.run("batch shows its items' tool usage, and each item its runs'", async () => {
+    const out = await okCall(person, "batch", { batchId, results: true, limit: 10 });
+    eq(obj(out.batch, "batch").toolUsage, [TOOL_USAGE_ROW], "the batch's toolUsage");
+    const item = list(out.results, "results").find((r) => r.runId === firstBatchRun);
+    assert(item, "no item for the ended run");
+    eq(item.toolUsage, [TOOL_USAGE_ROW], "the item's toolUsage");
   });
   await batchControlCases(c, host, person, taskId, batchId);
 }
@@ -3228,6 +3363,7 @@ const FLOW_GROUPS: Array<[string, (c: FullCtx) => Promise<void>]> = [
   ["walls", wallCases],
   ["consent", consentCases],
   ["definitions", definitionCases],
+  ["labels", labelCases],
   ["nextAt", nextAtCases],
   ["reads", readCases],
   ["delete", deleteCases],

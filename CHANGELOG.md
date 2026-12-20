@@ -4,11 +4,33 @@
 
 ### Breaking
 
-- On an agent worker default with no `execution.modelGateway`, a run with spend accounts or an input-token cap is refused before it starts (`budget_needs_gateway`) instead of running on the built-in engine, and `runs.maxRunInputTokens` fails the boot (ADR-0086, [docs](https://docs.nimblebrain.ai/config/nimblebrain-json/#execution)).
+- The runtime refuses to start without an agent worker: set `NB_AGENT_RUNTIME` and `NB_AGENT_RUNTIME_URL`, or `execution` in `nimblebrain.json` (the Compose file and dev launchers start one) (ADR-0088, [docs](https://docs.nimblebrain.ai/config/nimblebrain-json/#execution)).
+- A run with spend accounts or an input-token cap is held only by a model gateway that enforces grants: with no `execution.modelGateway` it is refused before it starts (`budget_needs_gateway`), behind a gateway that does not enforce grants likewise (`budget_needs_grants`), and `runs.maxRunInputTokens` with no gateway fails the boot (ADR-0086, ADR-0088).
+- The root package no longer exports `AgentEngine`, `callModel`, `buildRegistry` or `buildModelResolver`.
+- The connector OAuth `redirect_uri` is always the instance's own `/v1/mcp-auth/callback`; the OAuth callback bouncer mode is gone and `NB_OAUTH_BOUNCER_*` are no longer read ([docs](https://docs.nimblebrain.ai/config/environment/#public-origin-and-callbacks)).
 
 ### Added
 
-- **Questions about spreadsheets and CSV files.** The built-in `datasets` plugin, on by default, gives agents `datasets__describe` and `datasets__query`: one read-only SQL `SELECT` over CSV, TSV and Excel files in Files, so a total is computed from every row and only the result reaches the model. It needs up to 2 GiB of memory free beside the runtime; `"plugins": { "datasets": false }` turns it off ([docs](https://docs.nimblebrain.ai/using/spreadsheets/), [config](https://docs.nimblebrain.ai/config/nimblebrain-json/#datasets)).
+- **Questions about spreadsheets and CSV files.** The built-in `datasets` plugin, on by default, gives agents `datasets__describe`, `datasets__query` and `datasets__chart`: one read-only SQL `SELECT` over CSV, TSV and Excel files in Files, so a total is computed from every row and only the result reaches the model, and a result can be drawn in the conversation as a bar, line or point chart. It needs up to 2 GiB of memory free beside the runtime; `"plugins": { "datasets": false }` turns it off ([docs](https://docs.nimblebrain.ai/using/spreadsheets/), [config](https://docs.nimblebrain.ai/config/nimblebrain-json/#datasets)).
+
+- **Layout views.** A tool names a layout its server publishes, and the host draws it inline with the result: a chart, a table and the standard A2UI components, from the result's `structuredContent`. The model gets the result's text, not the data. This is the A2UI MCP extension (`org.a2ui/ui`, ADR-0087), which the runtime claims to every server with the catalogs it draws. A view is drawn in a sandboxed frame that loads nothing from the network, and it sends nothing back to its server. See [Layout views](https://docs.nimblebrain.ai/apps/layout-views/).
+
+### Changed
+
+- A connector sign-in identifies the instance by its client metadata document (`/v1/mcp-auth/client-metadata.json` on an `https` public origin) at a vendor that accepts one, and registers a client dynamically everywhere else. Connections that already hold a registered client keep it. `NB_OAUTH_CLIENT_METADATA_DOCUMENT=false` turns the document off ([docs](https://docs.nimblebrain.ai/config/environment/#public-origin-and-callbacks)).
+- While the datasets plugin is on, a CSV, TSV or Excel sheet over 8 KB reaches the model as its first rows and a note to query the rest, as an attachment and from `files__read`, in place of up to 200 KB of text ([docs](https://docs.nimblebrain.ai/using/spreadsheets/#what-the-model-sees-of-a-table)).
+- A CSV or TSV a tool links to shows in chat as a chip that opens in the Artifacts panel, not as its rows printed in the conversation.
+- Files accepts TSV (`text/tab-separated-values`), and `files.allowedTypes` lists it by default.
+- Conversation titles and history-fold summaries run on the default runtime as short runs with thinking off, on every runtime; the runtime makes no model call of its own (ADR-0088). On a full worker pool they fall back at once (a title cut from the message, no fold) instead of waiting, and `nb_agent_runtime_failures_total` gains a `source` label (`turn`, `title`, `compaction`) ([docs](https://docs.nimblebrain.ai/deploy/observability/)).
+- `views` is a reserved connector name: it belongs to the platform app that serves the document a layout view is drawn with (ADR-0087). Install refuses a connector under it, and boot skips a stored entry that has it, with a warning.
+
+### Fixed
+
+- A `.csv` attached or uploaded from a browser on Windows with Excel installed is taken in as `text/csv`. The browser sends it as `application/vnd.ms-excel`, a type the allowlist refuses.
+
+### Removed
+
+- The in-process (native) engine, the runtime's provider SDK clients, `--native` and `NB_AGENT_RUNTIME=native`, and the `nb_native_fallback_total` metric.
 
 ## [0.98.0] - 2026-12-17
 

@@ -1,4 +1,3 @@
-import type { LanguageModelV4 } from "@ai-sdk/provider";
 import type { Brand } from "../brand/index.ts";
 import type { CatalogConfig } from "../config/catalogs.ts";
 import type { ExecutionConfig } from "../config/execution.ts";
@@ -10,14 +9,14 @@ import type { SecretsConfig } from "../config/secrets.ts";
 import type { WorkspacesConfig } from "../config/workspaces.ts";
 import type { ConnectorsConfig } from "../connectors/providers/config.ts";
 import type { PluginRequestAnswer } from "../conversation/types.ts";
-import type { EventSink, ThinkingEffort, WrapUpLimit } from "../engine/types.ts";
 import type { AgentRuntime } from "../execution/types.ts";
 import type { ContentPart, FileReference } from "../files/types.ts";
 import type { IdentityProvider, UserIdentity } from "../identity/provider.ts";
 import type { UserStore } from "../identity/user.ts";
 import type { ProvidersConfig } from "../model/registry.ts";
 import type { NotificationsPollConfig } from "../notifications/poll-config.ts";
-import type { TokenUsage } from "../usage/types.ts";
+import type { EventSink, ThinkingEffort, WrapUpLimit } from "../run/types.ts";
+import type { RunToolUsage, TokenUsage } from "../usage/types.ts";
 import type { WorkspaceStore } from "../workspace/workspace-store.ts";
 import type { AdmissionLease } from "./admission.ts";
 import type { RunTrigger } from "./run-spec.ts";
@@ -39,14 +38,6 @@ export interface IdentityStores {
 }
 
 export interface RuntimeConfig {
-  /**
-   * One model that serves every model string, in place of the provider
-   * registry. For tests and embedders that bring their own adapter; it has no
-   * `nimblebrain.json` form. Slots, policy and provider listings still read
-   * `models` and `providers`.
-   */
-  languageModel?: LanguageModelV4;
-
   /** Provider configuration. Absent means Anthropic, keyed from the environment. */
   providers?: ProvidersConfig["providers"];
 
@@ -536,6 +527,15 @@ export interface TaskRequest {
    * for (`src/runtime/spend.ts`). Absent = no account.
    */
   spendAccounts?: SpendAccount[];
+  /**
+   * What the run is about, as the caller names it: opaque key-value pairs the
+   * door checks against the bounds in `src/runtime/labels.ts` (at most 8; each
+   * key 1-64 characters of `[a-z0-9._-]` starting with `[a-z]`, each value a string of 1-256), and
+   * refuses out of bounds before the run starts (`RunLabelsInvalidError`). The
+   * kernel stamps them on every usage ledger line the run produces and never
+   * interprets them. Absent = no labels.
+   */
+  labels?: Record<string, string>;
   /** Glob patterns filtering which tools are available. Matches use the same logic as chat. */
   allowedTools?: string[];
   /**
@@ -642,6 +642,8 @@ export interface TaskResult {
   costUsd: number;
   /** See `RunHandle.unpricedCalls`. */
   unpricedCalls?: number;
+  /** See `RunHandle.toolUsage`. */
+  toolUsage?: RunToolUsage[];
   /**
    * Every skill the run was given, or that missed it, in order: the ones it
    * declared, the ones delivered before a held call or after a promotion, and

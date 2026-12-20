@@ -1,14 +1,15 @@
 import { oauthClientIdentity } from "../../brand/index.ts";
-import type { EventSink } from "../../engine/types.ts";
 import type {
   HostResourcesRateLimit,
   HostResourcesResolver,
   ResourceArgumentsResolver,
 } from "../../host-resources/index.ts";
 import { resolveUserDisplayName } from "../../identity/user.ts";
+import { mcpClientMetadataUrl } from "../../oauth/client-metadata.ts";
 import { mcpAuthCallbackUrl } from "../../oauth/mcp-callback-url.ts";
 import { isMintedFleetSource } from "../../oauth/minted-credential-provider.ts";
 import { log } from "../../observability/log.ts";
+import type { EventSink } from "../../run/types.ts";
 import { personalConnectorWireName } from "../../tools/identity-sources.ts";
 import { type ConnectorMcpContext, McpSource } from "../../tools/mcp-source.ts";
 import type { ToolRegistry } from "../../tools/registry.ts";
@@ -192,6 +193,7 @@ async function buildUserOAuthProvider(
     ...(ownerDisplayName ? { ownerDisplayName } : {}),
     serverName,
     callbackUrl: mcpAuthCallbackUrl(),
+    clientMetadataUrl: mcpClientMetadataUrl(),
     allowInsecureRemotes: opts?.allowInsecureRemotes === true,
     headlessAuthProbe: ref.headlessAuthProbe === true,
     onInteractiveAuthRequired,
@@ -247,8 +249,8 @@ export async function buildUrlOAuthProvider(
   }
   const wsId = wsContext.workspaceId;
   const workDir = wsContext.workDir;
-  // Resolve the OAuth callback through the single source of truth
-  // (bouncer-aware). Boot-start MUST register the same redirect_uri the
+  // Resolve the OAuth callback through the single source of truth.
+  // Boot-start MUST register the same redirect_uri the
   // interactive `initiate` flow uses — otherwise the provider's DCR
   // drift check discards client.json, re-registration mints a new
   // client_id, and the stored refresh token is orphaned (silent refresh
@@ -256,7 +258,7 @@ export async function buildUrlOAuthProvider(
   // that times out at boot). See src/oauth/mcp-callback-url.ts.
   const callbackUrl = mcpAuthCallbackUrl();
   // Startup warning when a URL-ref connector is being wired with no externally
-  // reachable origin and no bouncer — the callback resolved to localhost.
+  // reachable origin — the callback resolved to localhost.
   // Only safe for local dev; in prod the authorization server would get a
   // redirect_uri pointing at the pod's localhost. One log per process.
   if (callbackUrl.startsWith("http://localhost")) {
@@ -287,6 +289,7 @@ export async function buildUrlOAuthProvider(
     serverName,
     workspaceContext: wsContext,
     callbackUrl,
+    clientMetadataUrl: mcpClientMetadataUrl(),
     allowInsecureRemotes: opts?.allowInsecureRemotes === true,
     headlessAuthProbe: ref.headlessAuthProbe === true,
     onInteractiveAuthRequired,
@@ -523,6 +526,10 @@ export async function startConnectorSource(
     wrappedCallback,
   );
 
+  // The catalog decides the transport's sign-in handling, which applies only
+  // with an OAuth provider, and the connection's catalog identity, which
+  // always does.
+  const { catalogId, ...catalogTransport } = await catalogTransportOptions(ref, owner);
   const source = new McpSource(
     sourceName,
     {
@@ -533,7 +540,8 @@ export async function startConnectorSource(
         (await resolveRefTransport(ref, opts.readCatalog, owner)).transportConfig,
       allowInsecure: opts?.allowInsecureRemotes === true,
       authProvider,
-      ...(authProvider ? await catalogTransportOptions(ref, owner) : {}),
+      ...(authProvider ? catalogTransport : {}),
+      ...(catalogId ? { catalogId } : {}),
       // A restart that reconnects tells the lifecycle, so a connection recorded
       // `dead` by a failed start reads `running` once `HealthMonitor` (or an
       // inline recovery) heals it. The first successful start notifies from

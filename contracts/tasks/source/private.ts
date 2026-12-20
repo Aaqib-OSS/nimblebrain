@@ -20,12 +20,21 @@
 
 import { type Static, type TSchema, Type } from "@sinclair/typebox";
 import {
+  AUTOMATIC_LABELS,
+  CURRENCY_PATTERN,
+  LabelKey,
   MAX_ALLOWED_TOOLS,
   MAX_BODY_LENGTH,
   MAX_DELIVER_TARGETS,
+  MAX_LABEL_VALUE_LENGTH,
   MAX_OUTPUT_SCHEMA_BYTES,
+  MAX_RUN_LABELS,
+  MAX_RUN_TOOL_USAGE,
   MAX_SKILL_NAME_LENGTH,
   MAX_TOOL_GLOB_LENGTH,
+  MAX_TOOL_USAGE_SERVER_LENGTH,
+  MAX_USAGE_DECIMAL_LENGTH,
+  MAX_USAGE_METER_LENGTH,
   MaxInputTokensField,
   MaxIterationsField,
   MaxRunDurationField,
@@ -33,6 +42,9 @@ import {
   OneOf,
   StringEnum,
   THINKING_EFFORTS,
+  USAGE_DECIMAL_PATTERN,
+  USAGE_METER_PATTERN,
+  USAGE_UNITS,
 } from "./public.ts";
 
 const CLOSED = { additionalProperties: false } as const;
@@ -49,7 +61,7 @@ const RunId = Opaque("The run's id, minted by the implementation.", 128);
 const Token = (description: string) => Type.Integer({ minimum: 0, description });
 
 /** The names the shared schemas are emitted under in `$defs`. */
-type SharedName = "occurrence" | "work_spec" | "run_outcome" | "notice";
+type SharedName = "occurrence" | "work_spec" | "run_outcome" | "notice" | "run_labels";
 
 /** A reference to one of the shared schemas below, typed as it. */
 function Ref<T extends TSchema>(name: SharedName, _schema: T) {
@@ -109,6 +121,26 @@ const SpendAccount = Type.Object(
   },
   CLOSED,
 );
+
+// ── run_labels ───────────────────────────────────────────────────────────
+
+/**
+ * A run's labels, within the bounds the host's door holds every run to: at most 8, each key
+ * 1 to 64 characters of lowercase letters, digits, `.`, `_` and `-` starting with a letter,
+ * each value 1 to 256 characters. The host stamps them on every usage line the run writes and
+ * reads none of them.
+ * Shared so an implementation checks a definition's label mapping against the one statement
+ * of the bounds; the work spec's `labels` is the same schema.
+ */
+export const RunLabels = Type.Unsafe<Record<string, string>>({
+  type: "object",
+  maxProperties: MAX_RUN_LABELS,
+  propertyNames: LabelKey,
+  additionalProperties: { type: "string", minLength: 1, maxLength: MAX_LABEL_VALUE_LENGTH },
+  description:
+    `What the run is about, for the host to stamp on its usage: ${AUTOMATIC_LABELS.map((k) => `\`${k}\``).join(" and ")} ` +
+    "(the run's task id, and its batch id when it belongs to one), and each label its definition maps from the run's input. Opaque to the host.",
+});
 
 /**
  * An agent run through the host's door. The door wraps `input` and every
@@ -211,6 +243,7 @@ const AgentWorkSpec = Type.Object(
         },
       ),
     ),
+    labels: Type.Optional(RunLabels),
   },
   CLOSED,
 );
@@ -269,6 +302,47 @@ const OutcomeToolCall = Type.Object(
   CLOSED,
 );
 
+/** A non-negative decimal string, as the usage report schema writes one. */
+const UsageDecimal = (description: string) =>
+  Type.String({ maxLength: MAX_USAGE_DECIMAL_LENGTH, pattern: USAGE_DECIMAL_PATTERN, description });
+
+/**
+ * One row of what a run's tool calls reported using: the report entries of one server, meter,
+ * unit and cost currency (or none), summed exactly. Never another server's data: a meter
+ * name and figures the server reported, as text.
+ */
+const OutcomeToolUsage = Type.Object(
+  {
+    server: Type.String({
+      minLength: 1,
+      maxLength: MAX_TOOL_USAGE_SERVER_LENGTH,
+      description: "The connector's server name the calls went to.",
+    }),
+    meter: Type.String({
+      maxLength: MAX_USAGE_METER_LENGTH,
+      pattern: USAGE_METER_PATTERN,
+      description: "The server's dotted meter name.",
+    }),
+    unit: StringEnum(USAGE_UNITS, { description: "What one of quantity is." }),
+    quantity: UsageDecimal("The exact sum of the entries' quantities."),
+    cost: Type.Optional(
+      Type.Object(
+        {
+          amount: UsageDecimal("The exact sum of the entries' costs."),
+          unit: Type.String({ pattern: CURRENCY_PATTERN, description: "An ISO 4217 code." }),
+        },
+        { ...CLOSED, description: "What the provider said the entries cost. Never in costUsd." },
+      ),
+    ),
+    entries: Type.Integer({ minimum: 1, description: "Report entries summed into the row." }),
+    unpricedEntries: Type.Integer({
+      minimum: 0,
+      description: "Of those, the entries with no cost.",
+    }),
+  },
+  CLOSED,
+);
+
 /**
  * How a run ended. Every implementation receives it, so it is closed and
  * small: the host reports what only it observed, and the implementation
@@ -318,6 +392,13 @@ export const RunOutcome = Type.Object(
     costUsd: Type.Number({ minimum: 0, description: "What its model calls cost." }),
     unpricedCalls: Type.Optional(
       Type.Integer({ minimum: 1, description: "Model calls with no known rates, not in costUsd." }),
+    ),
+    toolUsage: Type.Optional(
+      Type.Array(OutcomeToolUsage, {
+        maxItems: MAX_RUN_TOOL_USAGE,
+        description:
+          "What the run's tool calls reported using, one row per (server, meter, unit, cost currency or none). Its cost is the servers' and stays out of costUsd.",
+      }),
     ),
     spendAccountId: Type.Optional(
       Type.String({
@@ -428,6 +509,7 @@ export const SHARED: Record<SharedName, TSchema> = {
   work_spec: WorkSpec,
   run_outcome: RunOutcome,
   notice: Notice,
+  run_labels: RunLabels,
 };
 
 const Notices = Type.Array(Ref("notice", Notice));

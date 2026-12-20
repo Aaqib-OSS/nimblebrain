@@ -12,10 +12,11 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { LanguageModelV4Message } from "@ai-sdk/provider";
+import type { Message } from "../../src/conversation/message.ts";
 import { DEV_IDENTITY } from "../../src/identity/providers/dev.ts";
 import { TASK_IDENTITY } from "../../src/prompt/compose.ts";
 import { Runtime } from "../../src/runtime/runtime.ts";
+import { onScriptedAgent } from "../helpers/acp/scripted-model-agent.ts";
 import { devProvider } from "../helpers/dev-provider.ts";
 import { createMockModel } from "../helpers/mock-model.ts";
 import { type RecordedCall, recordingModel } from "../helpers/recording-model.ts";
@@ -25,14 +26,14 @@ const testDir = join(tmpdir(), `nimblebrain-task-prefix-${Date.now()}`);
 let runtime: Runtime;
 let calls: RecordedCall[];
 
-function systemText(prompt: LanguageModelV4Message[]): string {
+function systemText(prompt: Message[]): string {
   return prompt
     .filter((m) => m.role === "system")
     .map((m) => (m.role === "system" ? m.content : ""))
     .join("\n");
 }
 
-function runtimeContext(prompt: LanguageModelV4Message[]): string {
+function runtimeContext(prompt: Message[]): string {
   const last = prompt.findLast((m) => m.role === "user");
   if (!last || !Array.isArray(last.content)) return "";
   const head = last.content.find(
@@ -49,7 +50,7 @@ beforeAll(async () => {
   calls = recorder.calls;
   runtime = await Runtime.start({
     identityProvider: devProvider,
-    languageModel: recorder.model,
+    ...onScriptedAgent(recorder.model),
     logging: { disabled: true },
     workDir: testDir,
     telemetry: { enabled: false },

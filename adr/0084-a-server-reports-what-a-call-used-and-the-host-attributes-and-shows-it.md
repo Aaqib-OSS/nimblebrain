@@ -155,7 +155,8 @@ schema is the contract, and the SDKs are one implementation of it.
   between a model call and a tool report; a line written before it reads as a model
   call. A tool line carries the server and tool names, the entry as received, the
   receipt time, and the attribution a model call's line carries, plus the client's
-  self-reported name for a call made at the MCP endpoint.
+  self-reported name for a call made at the MCP endpoint, and the connector's
+  catalog id when it has one.
 - **It is auditable without naming the provider.** The ledger line keeps the call's
   trace id. The server logs the provider's reference for the call (the request or
   run id the provider returned, or one the server set on the request) with the
@@ -170,8 +171,8 @@ schema is the contract, and the SDKs are one implementation of it.
   server and status only: `meter` is the server's string, so it never becomes a
   metric label. Nothing reads usage back from a copy.
 - **No report is unknown, not zero.** A call without a report adds no usage, and
-  the page shows each connector called in the period with its calls and whether
-  they reported, so a server that never reports reads as unknown, not free.
+  the page shows each connector called in the period with its calls, so a server
+  absent from tool usage reported nothing and reads as unknown, not free.
 
 ### Every connector call is recorded
 
@@ -185,9 +186,18 @@ unless the server reports it.
   not the server reports usage. It records the server, the tool, whether the call
   succeeded, how long it took, whether it carried a report, and the attribution a
   tool line carries: user, workspace, run, conversation, origin, and client.
+- **A connector's line carries its catalog id**, the id identified analytics name it
+  by, when its source is a catalog entry's server; a connector added by URL carries
+  none. The identity is the connector's catalog binding, decided when the
+  connector starts (as its catalog UI and sign-in handling are) and stamped on
+  each line as it is written, because a connector's install record is gone once
+  it is uninstalled while its lines remain. Usage groups a connector by it, so one catalog connector
+  installed in several workspaces, or as a person's own, is one connector, and two
+  different servers installed under one name stay apart. The source name stays on
+  the line as written.
 - **A call line is a fact the host observed, not a figure about usage.** A server
-  that never reports appears with its calls and "usage not reported", never as a
-  cost of zero. Nothing sums a call line into tokens, model cost, tool usage, or a
+  that never reports appears with its calls and no usage, never as a cost of
+  zero. Nothing sums a call line into tokens, model cost, tool usage, or a
   run's metering.
 - **What counts as a connector call.** A call to a source that is not the kernel's
   (`nb`), an identity source, or a platform app. The host holds one set of its own
@@ -204,24 +214,37 @@ unless the server reports it.
 ### Attribution: a run carries labels
 
 **A run's description may name labels: at most 8, each key at most 64 characters of
-lowercase letters, digits, `.`, `_` and `-`, each value at most 256 characters. The
+lowercase letters, digits, `.`, `_` and `-` starting with a letter, each value at most 256 characters. The
 source starting the run chooses them, the door refuses a description whose labels
 are out of bounds, and the kernel stamps them on every ledger line the run
 produces, model and tool alike, without interpreting them.** This is the shape
 spend accounts already have: the source names ids, and the door never reads their
 meaning.
 
-The source that knows what a run is about sets them. A task names its task and its
-batch, and a task definition may map fields of its input to labels, so every run
-over one customer record carries the same value, and that record's usage is one
-filtered read of the ledger across any number of runs and tasks. A definition that
-maps fields is refused when it is written unless each mapped key meets the key
-rule, the mapped keys and the labels the task sets itself fit within the count, and
-each field's input schema bounds it to a string within the value limit, so no input
-that passes the task's schema can produce a run the door refuses. A conversation
-names none, and a call at the MCP endpoint, which belongs to no run, carries none.
-Totals are computed on read by filtering and grouping on labels; nothing is rolled
-up in advance.
+The work splits along that line:
+
+- **The kernel's part.** The door checks a description's labels against the bounds
+  and refuses one out of them before the run starts. It carries the labels in the
+  run's context and stamps them on every ledger line the run produces: its model
+  calls, its tool calls' usage reports, and its connector calls. It branches on no
+  key, parses no value, and derives no label of its own.
+- **The source's part.** A source derives its runs' labels, because only the source
+  knows what a run is about. For tasks that is the tasks contract's work spec, which
+  the plugin fills from the task, its batch, and the input fields the task
+  definition maps to labels. The plugin checks the mapping when the definition is
+  written: it refuses a definition unless each mapped key meets the key rule, the
+  mapped keys and the labels the task sets itself fit within the count, and each
+  mapped field's input schema bounds it to a string within the value limit, so no
+  input that passes the task's schema produces a run the door refuses.
+
+So every run over one customer record carries the same value, and that record's
+usage is one filtered read of the ledger across any number of runs and tasks. A
+conversation names none, and a call at the MCP endpoint, which belongs to no run,
+carries none. Totals are computed on read by filtering and grouping on labels;
+nothing is rolled up in advance. Labels are stamped when a line is written, not
+joined from run records when it is read: run records are pruned on their own
+retention, shorter than the ledger's, and the ledger reads without a tasks plugin
+bound.
 
 A call made on a run's behalf after it ends, such as the assessment of its
 deliverable, carries that run's labels.
@@ -231,16 +254,18 @@ deliverable, carries that run's labels.
 Usage is read through the usage report, so every view that reads it gets tool usage
 the same way:
 
-- **Meters are a dimension beside models.** The report groups tool lines by server
-  and meter, and can group any line by a label key or by client.
+- **Meters are a dimension beside models.** The report groups tool lines by
+  connector and meter, and can group any line by a label key or by client. A
+  catalog connector is grouped by its catalog id across its installs and shown by
+  its catalog entry's title; a custom connector by its source name.
 - **Cost is shown where a figure exists, and its absence is shown.** A tool entry
   with a `cost` shows it, marked as reported by the provider; one without shows
   its quantity and unit only. A total that includes tool cost says how many entries
   it could not price, as model cost already does for unpriced calls.
-- **Calls are shown per server beside what they reported.** The report counts each
-  connector's calls, failures, and calls that carried a report, grouped as tool
-  usage is, so the page lists every connector called in the period and whether its
-  usage is reported, all, partly, or not at all.
+- **Calls are shown per connector.** The report counts each connector's calls,
+  failures, and calls that carried a report, grouped as tool usage is. The page
+  lists what was called, with its calls and failures; a connector absent from tool
+  usage reported nothing.
 - **Every place that shows a run's tokens shows its meters**: the usage page, per
   workspace and for the org, a task run's result, and a batch.
 

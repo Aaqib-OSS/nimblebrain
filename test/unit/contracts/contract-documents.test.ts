@@ -9,6 +9,12 @@ import ts from "typescript";
 import type { ContractSource } from "../../../contracts/scripts/contract-source.ts";
 import { emit } from "../../../contracts/scripts/emit-contracts.ts";
 import { emitTypes, tsType, typeName } from "../../../contracts/scripts/emit-types.ts";
+import {
+  LABEL_KEY_PATTERN,
+  MAX_LABEL_KEY_LENGTH,
+  MAX_LABEL_VALUE_LENGTH,
+  MAX_RUN_LABELS,
+} from "../../../src/runtime/labels.ts";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 
@@ -44,7 +50,7 @@ const DOCUMENTS = {
   datasets: read("schemas/contracts/datasets/v1/contract.json"),
 };
 
-const SHARED_DEFS = ["notice", "occurrence", "run_outcome", "work_spec"];
+const SHARED_DEFS = ["notice", "occurrence", "run_labels", "run_outcome", "work_spec"];
 /** Every schema a document shares: the tasks contract's, and the conversations contract's id grammar and event. */
 const SHARED_REFS = [...SHARED_DEFS, "conversation_id", "event"];
 
@@ -132,6 +138,7 @@ describe.each(Object.entries(DOCUMENTS))("the %s contract document", (_name, doc
         ? [
             ["describe", ["/file"]],
             ["query", ["/tables/*/file"]],
+            ["chart", ["/tables/*/file"]],
           ]
         : [],
     );
@@ -491,6 +498,56 @@ describe("the tasks contract document", () => {
     expect(output({ ...run, work: { ...work, spendAccounts: [account] } })).toBe(false);
   });
 
+  test("states the run labels bounds the host's door holds every run to", () => {
+    const labels = doc.$defs.run_labels as Record<string, unknown>;
+    expect(labels.maxProperties).toBe(MAX_RUN_LABELS);
+    expect(labels.propertyNames).toEqual({
+      minLength: 1,
+      maxLength: MAX_LABEL_KEY_LENGTH,
+      pattern: LABEL_KEY_PATTERN.source,
+    });
+    expect(labels.additionalProperties).toEqual({
+      type: "string",
+      minLength: 1,
+      maxLength: MAX_LABEL_VALUE_LENGTH,
+    });
+    const { description: _, ...bounds } = labels;
+    const workLabels = (
+      doc.$defs.work_spec as { oneOf: Array<{ properties: Record<string, unknown> }> }
+    ).oneOf[0]?.properties.labels as Record<string, unknown>;
+    const { description: __, ...workBounds } = workLabels;
+    expect(workBounds).toEqual(bounds);
+  });
+
+  test("the work spec's labels hold to the door's bounds", () => {
+    const work = schema("work_spec");
+    const spec = { kind: "agent", prompt: "p", allowedTools: ["*"] };
+    const eight = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`k${i}`, "v"]));
+    expect(work({ ...spec, labels: { task: "task_1", batch: "batch_1", lead: "l-1" } })).toBe(true);
+    expect(work({ ...spec, labels: eight })).toBe(true);
+    expect(work({ ...spec, labels: { ...eight, k8: "v" } })).toBe(false);
+    expect(work({ ...spec, labels: { Lead: "x" } })).toBe(false);
+    expect(work({ ...spec, labels: { ["k".repeat(65)]: "x" } })).toBe(false);
+    expect(work({ ...spec, labels: { lead: "" } })).toBe(false);
+    expect(work({ ...spec, labels: { lead: "v".repeat(257) } })).toBe(false);
+    expect(work({ ...spec, labels: { lead: 1 } })).toBe(false);
+  });
+
+  test("a definition maps at most the labels the door leaves after task and batch", () => {
+    const create = schema("create_input");
+    const make = (labels: unknown) => ({
+      manifest: { name: "n", allowedTools: ["*"], labels },
+      body: "b",
+    });
+    const six = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`k${i}`, `p${i}`]));
+    expect(create(make({ lead: "leadId" }))).toBe(true);
+    expect(create(make(six))).toBe(true);
+    expect(create(make({ ...six, k6: "p6" }))).toBe(false);
+    expect(create(make({ "Bad Key": "p" }))).toBe(false);
+    expect(create(make({ lead: "" }))).toBe(false);
+    expect(schema("update_input")({ taskId: "t", manifest: { labels: null } })).toBe(true);
+  });
+
   test("bounds the work spec's prompt, skills and outputSchema, and an offered event's text", () => {
     const work = schema("work_spec");
     const spec = { kind: "agent", prompt: "p", allowedTools: ["*"] };
@@ -575,6 +632,79 @@ describe("the tasks contract document", () => {
       expect(outcome({ ...notStarted, ...spend })).toBe(true);
       const other = { code: "consent_missing", transient: false };
       expect(outcome({ ...notStarted, error: other, ...spend })).toBe(false);
+    });
+
+    describe("its tool usage", () => {
+      const row = {
+        server: "acme-search",
+        meter: "search.request",
+        unit: "request",
+        quantity: "3",
+        cost: { amount: "0.0042", unit: "USD" },
+        entries: 3,
+        unpricedEntries: 0,
+      };
+      const usage = (rows: unknown[]) => ({ ...base, toolUsage: rows });
+
+      test("takes rows within the usage report's bounds, at most 64, with or without a cost", () => {
+        expect(outcome(usage([row]))).toBe(true);
+        const { cost: _, ...unpriced } = row;
+        expect(outcome(usage([{ ...unpriced, entries: 2, unpricedEntries: 2 }]))).toBe(true);
+        expect(outcome(usage(Array.from({ length: 64 }, () => row)))).toBe(true);
+        expect(outcome(usage(Array.from({ length: 65 }, () => row)))).toBe(false);
+        expect(outcome(usage([]))).toBe(true);
+      });
+
+      test("refuses a bad decimal, a unit or currency it does not know, and any other field", () => {
+        for (const quantity of ["-1", "1e3", ".5", "01", "1.", "1".repeat(33)]) {
+          expect({ quantity, ok: outcome(usage([{ ...row, quantity }])) }).toEqual({
+            quantity,
+            ok: false,
+          });
+        }
+        expect(outcome(usage([{ ...row, cost: { amount: "0,5", unit: "USD" } }]))).toBe(false);
+        expect(outcome(usage([{ ...row, unit: "credit" }]))).toBe(false);
+        expect(outcome(usage([{ ...row, cost: { amount: "1", unit: "usd" } }]))).toBe(false);
+        expect(outcome(usage([{ ...row, meter: "Search Request" }]))).toBe(false);
+        expect(outcome(usage([{ ...row, server: "" }]))).toBe(false);
+        expect(outcome(usage([{ ...row, status: "final" }]))).toBe(false);
+        expect(outcome(usage([{ ...row, entries: 0 }]))).toBe(false);
+        const { entries: _, ...noEntries } = row;
+        expect(outcome(usage([noEntries]))).toBe(false);
+      });
+
+      test("states the usage report schema's bounds", () => {
+        const report = JSON.parse(
+          readFileSync(resolve(ROOT, "schemas/usage/v1/usage.schema.json"), "utf-8"),
+        ) as {
+          $defs: {
+            decimal: Record<string, unknown>;
+            item: { properties: Record<string, Record<string, unknown>> };
+          };
+        };
+        const item = report.$defs.item.properties;
+        const toolUsage = (
+          doc.$defs.run_outcome as {
+            properties: { toolUsage: { maxItems: number; items: Record<string, unknown> } };
+          }
+        ).properties.toolUsage;
+        expect(toolUsage.maxItems).toBe(64);
+        const props = toolUsage.items.properties as Record<string, Record<string, unknown>>;
+        const bounds = (schema: Record<string, unknown> | undefined) => ({
+          maxLength: schema?.maxLength,
+          pattern: schema?.pattern,
+        });
+        const decimal = bounds(report.$defs.decimal);
+        expect(bounds(props.quantity)).toEqual(decimal);
+        const cost = props.cost?.properties as Record<string, Record<string, unknown>>;
+        expect(bounds(cost.amount)).toEqual(decimal);
+        expect(cost.unit?.pattern).toBe(
+          (item.cost?.properties as Record<string, Record<string, unknown>> | undefined)?.unit
+            ?.pattern,
+        );
+        expect(props.unit?.enum).toEqual(item.unit?.enum);
+        expect(bounds(props.meter)).toEqual(bounds(item.meter));
+      });
     });
   });
 

@@ -1,17 +1,15 @@
 import { type Context, Hono } from "hono";
+import { oauthClientIdentity } from "../../brand/index.ts";
 import { WORKSPACE_PRINCIPAL_ID } from "../../connectors/runtime/connection.ts";
 import {
   ConnectorAlreadyConnectedError,
   ConnectorBusyError,
 } from "../../connectors/runtime/lifecycle.ts";
 import { IdentityConnectorStore } from "../../identity/connector-store.ts";
-import { getBouncerMode } from "../../oauth/bouncer-config.ts";
 import {
-  ENVELOPE_VERSION,
-  EnvelopeError,
-  signEnvelope,
-  verifyEnvelopeAsTenant,
-} from "../../oauth/envelope.ts";
+  MCP_CLIENT_METADATA_PATH,
+  mcpClientMetadataDocument,
+} from "../../oauth/client-metadata.ts";
 import {
   browserBindingMatches,
   buildFlowCookie,
@@ -33,7 +31,10 @@ import {
 } from "../../tools/oauth-flow-registry.ts";
 import { requireAuth } from "../middleware/auth.ts";
 import { requireWorkspace, WORKSPACE_ROUTE_PREFIX } from "../middleware/workspace.ts";
-import type { OAuthInitiateResponse } from "../schemas/responses.ts";
+import type {
+  OAuthClientMetadataDocumentResponse,
+  OAuthInitiateResponse,
+} from "../schemas/responses.ts";
 import { type AppContext, type AppEnv, apiError, json } from "../types.ts";
 import {
   connectorReturnUrl,
@@ -57,6 +58,9 @@ import { reinitiateParagraph } from "./oauth-error-page.ts";
  *   `<img>` or prefetch can't trigger a flow, and a browser's write from
  *   another origin is refused (`rejectCrossSiteWrites`, on every route).
  *
+ * - `GET /v1/mcp-auth/client-metadata.json` (unauthenticated): this
+ *   instance's Client ID Metadata Document, fetched by an authorization
+ *   server that takes a URL as the `client_id`.
  * - `GET /v1/mcp-auth/callback?code&state` (unauthenticated): the return
  *   leg of the OAuth dance. Looks up the pending flow in
  *   `oauth-flow-registry` by state and admits the request only when its
@@ -69,21 +73,15 @@ import { reinitiateParagraph } from "./oauth-error-page.ts";
  */
 // The redirect URI the platform registers with remote authorization
 // servers is resolved by the single source of truth in
-// `src/oauth/mcp-callback-url.ts` (bouncer-aware). Re-exported here
+// `src/oauth/mcp-callback-url.ts`. Re-exported here
 // because the web shell reaches it via the `manage_connectors` tool and
 // existing callers import it from this route module.
 export { mcpAuthCallbackUrl };
 
 export function mcpAuthRoutes(ctx: AppContext) {
-  // Eagerly validate bouncer config (if any) so a misconfigured
-  // deployment fails at server startup with a precise error, rather
-  // than serving traffic until the first user clicks "connect" and
-  // hitting a generic 500. Idempotent: returns the cached value on
-  // subsequent calls in the route handlers below.
-  getBouncerMode();
-  // Same for the fleet: with an authorizer token endpoint set, a missing or
-  // malformed tenant id or key refuses startup, since no fleet token can be minted
-  // without them.
+  // Validate the fleet identity eagerly: with an authorizer token endpoint set,
+  // a missing or malformed tenant id or key refuses startup, since no fleet
+  // token can be minted without them.
   assertFleetIdentityProvisioned();
 
   const app = new Hono<AppEnv>();
@@ -132,9 +130,7 @@ export function mcpAuthRoutes(ctx: AppContext) {
       // rather than the old spurious 500 (#679).
       if (started === null) return json<OAuthInitiateResponse>({ authorizationUrl: null });
 
-      // In bouncer mode the outbound URL carries a signed-envelope wrapping
-      // of the SDK-built inner `state`; the flow is keyed on the inner one.
-      const prepared = prepareAuthorization(started, serverName, wsId);
+      const prepared = prepareAuthorization(started);
       if (prepared instanceof Response) return prepared;
       const { authorizationUrl, state } = prepared;
       return answerWithBinding(state, authorizationUrl, serverName, wsId);
@@ -180,13 +176,30 @@ export function mcpAuthRoutes(ctx: AppContext) {
     // redirecting to nothing (#679).
     if (started === null) return json<OAuthInitiateResponse>({ authorizationUrl: null });
 
-    const prepared = prepareAuthorization(started, serverName, `user:${userId}`);
+    const prepared = prepareAuthorization(started);
     if (prepared instanceof Response) return prepared;
     const { authorizationUrl, state } = prepared;
     if (returnTarget) {
       setFlowReturnWorkspace(state, returnTarget.wsId, returnTarget.conversationId);
     }
     return answerWithBinding(state, authorizationUrl, serverName, `user:${userId}`);
+  });
+
+  // ── GET /v1/mcp-auth/client-metadata.json ─────────────────────────
+  //
+  // Unauthenticated: an authorization server fetches it, with no credential,
+  // when a flow gives this URL as its `client_id`. It names the instance and
+  // its callback and holds nothing secret. 404 when the instance offers no
+  // document (`mcpClientMetadataUrl`), so a server never reads one this
+  // instance would not send.
+  app.get(MCP_CLIENT_METADATA_PATH, (c) => {
+    const document = mcpClientMetadataDocument(oauthClientIdentity());
+    if (!document) return c.notFound();
+    // Short-lived: a changed callback or name must reach a server that
+    // caches the document within minutes, not a day.
+    return json<OAuthClientMetadataDocumentResponse>(document, 200, {
+      "Cache-Control": "public, max-age=300",
+    });
   });
 
   // ── GET /v1/mcp-auth/callback ─────────────────────────────────────
@@ -358,11 +371,9 @@ async function startIdentityAuthorization(
   }
 }
 
-/** Parse the SDK authorization URL, extract its `state`, and (in bouncer mode) wrap that state in a signed envelope — returning the final URL and inner state, or an error Response. */
+/** Parse the SDK authorization URL and extract its `state` — returning the URL and state, or an error Response. */
 function prepareAuthorization(
   authorizationUrl: string,
-  serverName: string,
-  flowContext: string,
 ): { authorizationUrl: string; state: string } | Response {
   let urlObj: URL;
   try {
@@ -378,35 +389,7 @@ function prepareAuthorization(
       "Authorization URL is missing required state parameter.",
     );
   }
-
-  // In bouncer mode, wrap the SDK-generated state in a signed
-  // envelope so the bouncer can route the callback back to this
-  // tenant. The inner state is what's bound to the cookie and what
-  // `oauth-flow-registry` is keyed on — both unchanged. The vendor
-  // sees only the wrapped value.
-  const bouncer = getBouncerMode();
-  if (!bouncer) {
-    return { authorizationUrl, state };
-  }
-  try {
-    const wrapped = signEnvelope({
-      tid: bouncer.tid,
-      inner: state,
-      tenantKey: bouncer.tenantKey,
-    });
-    urlObj.searchParams.set("state", wrapped);
-    return { authorizationUrl: urlObj.toString(), state };
-  } catch (err) {
-    // signEnvelope rejects inputs that violate the envelope's
-    // own contract (oversize inner, invalid tid). Both are
-    // pre-validated above (tid at config load, inner from the
-    // SDK), so reaching here implies a regression elsewhere.
-    // Match the error posture of the startAuth catch above:
-    // log the cause, surface a generic 500.
-    const msg = err instanceof Error ? err.message : String(err);
-    log.warn(`[mcp-auth] envelope wrap failed for ${serverName} (${flowContext}): ${msg}`);
-    return apiError(500, "internal_error", "Failed to wrap OAuth state.");
-  }
+  return { authorizationUrl, state };
 }
 
 const OAUTH_STATE_COOKIE = "nb_oauth_state";
@@ -459,8 +442,6 @@ type CallbackOutcome =
   | "scope_fallback"
   | "unknown_flow"
   | "cookie_mismatch"
-  | "envelope_missing"
-  | "envelope_invalid"
   | "missing_params"
   | "provider_error";
 
@@ -582,9 +563,7 @@ function answerProviderRefusal(c: Context<AppEnv>, refusal: CallbackFailure): Re
  * The flow a callback's state names, once the request's cookie is one of the
  * flow's browser bindings; otherwise the check that refused it.
  */
-function sessionFlow(c: Context<AppEnv>, wireState: string): string | CallbackFailure {
-  const state = recoverInnerState(c, wireState);
-  if (isCallbackFailure(state)) return state;
+function sessionFlow(c: Context<AppEnv>, state: string): string | CallbackFailure {
   const mismatch = verifyBrowserBinding(c, state);
   if (mismatch) return { ...mismatch, fields: { ...mismatch.fields, flow: flowId(state) } };
   return state;
@@ -604,7 +583,7 @@ function retryWithoutIdentityScopes(
 ): { authorizationUrl: string; state: string } | CallbackFailure | null {
   const url = takeScopeFallback(state);
   if (!url) return null;
-  const prepared = prepareAuthorization(url, "callback", flowId(state));
+  const prepared = prepareAuthorization(url);
   if (prepared instanceof Response) {
     return {
       outcome: "provider_error",
@@ -613,57 +592,6 @@ function retryWithoutIdentityScopes(
     };
   }
   return prepared;
-}
-
-/** Recover the inner OAuth state: unwrap the signed envelope in bouncer mode (rejecting an unwrapped or invalid envelope), else the wire state verbatim. Returns the inner state or a refusal. */
-function recoverInnerState(c: Context<AppEnv>, wireState: string): string | CallbackFailure {
-  // In bouncer mode the URL state arrives wrapped — unwrap it to
-  // recover the inner state, which is what the cookie binding and
-  // flow registry are keyed on. In direct mode (single-instance
-  // self-hosts) the wire state is the inner state. We refuse to
-  // unwrap an inner-shaped state in bouncer mode: a callback that
-  // bypassed the bouncer is either a stale flow from before bouncer
-  // mode was enabled (rare, user should re-initiate) or an attacker
-  // probing the platform's direct hostname.
-  const bouncer = getBouncerMode();
-  if (!bouncer) {
-    return wireState;
-  }
-  if (!wireState.startsWith(`${ENVELOPE_VERSION}.`)) {
-    return {
-      outcome: "envelope_missing",
-      response: c.html(
-        "<html><body><h3>Authorization state envelope missing.</h3>" +
-          `${reinitiateParagraph()}</body></html>`,
-        400,
-      ),
-    };
-  }
-  try {
-    const payload = verifyEnvelopeAsTenant({
-      wire: wireState,
-      tenantKey: bouncer.tenantKey,
-      expectedTid: bouncer.tid,
-    });
-    return payload.inner;
-  } catch (err) {
-    // Log the specific failure code for ops, but show the user a
-    // generic message — leaking which check failed gives an attacker
-    // an oracle for probing the envelope format.
-    const code = err instanceof EnvelopeError ? err.code : "unknown";
-    return {
-      outcome: "envelope_invalid",
-      // The specific check that failed goes to the operator, never to the
-      // user: naming it in the page would hand an attacker an oracle for
-      // probing the envelope format.
-      fields: { reason: code },
-      response: c.html(
-        "<html><body><h3>Authorization session invalid.</h3>" +
-          `${reinitiateParagraph()}</body></html>`,
-        400,
-      ),
-    };
-  }
 }
 
 /**

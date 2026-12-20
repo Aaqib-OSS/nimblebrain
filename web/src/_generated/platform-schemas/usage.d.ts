@@ -9,14 +9,14 @@ import { type Static, type TOptional } from "@sinclair/typebox";
  * guard (`src/usage/aggregate.ts`) all derive from this array
  * so a new dimension is added in exactly one place.
  */
-export declare const USAGE_GROUP_BYS: readonly ["day", "conversation", "model", "user", "origin", "provider", "workspace"];
+export declare const USAGE_GROUP_BYS: readonly ["day", "conversation", "model", "user", "origin", "provider", "workspace", "label"];
 /**
  * The dimensions a `day` row can be split by (`stackBy`). Only the
  * low-cardinality ones: a day row carries one entry per key, so an id-keyed
  * dimension (`conversation`) would multiply the row count by the
  * tenant's whole history.
  */
-export declare const USAGE_STACK_BYS: readonly ["model", "user", "origin", "provider", "workspace"];
+export declare const USAGE_STACK_BYS: readonly ["model", "user", "origin", "provider", "workspace", "label"];
 /**
  * Who a call was for. Mirrors `ToolCallOrigin` in `src/usage/types.ts`: a model
  * call's origins (`LlmCallOrigin`), plus `direct`, which only a tool line carries.
@@ -25,20 +25,24 @@ export declare const USAGE_ORIGINS: readonly ["chat", "task", "system", "direct"
 /**
  * The dimensions tool usage can be grouped by (`toolGroupBy`). `client` is the
  * outside client's self-reported name, which only a call at `/mcp/<wsId>` carries.
+ * `label` is the value of the run label `toolLabelKey` names.
  */
-export declare const USAGE_TOOL_GROUP_BYS: readonly ["server", "meter", "workspace", "user", "client", "origin"];
+export declare const USAGE_TOOL_GROUP_BYS: readonly ["server", "meter", "workspace", "user", "client", "origin", "label"];
 export declare const UsageReportInput: import("@sinclair/typebox").TObject<{
     scope: TOptional<import("@sinclair/typebox").TUnsafe<"org" | "user">>;
     period: TOptional<import("@sinclair/typebox").TUnsafe<"all" | "day" | "month" | "week">>;
     from: TOptional<import("@sinclair/typebox").TString>;
     to: TOptional<import("@sinclair/typebox").TString>;
-    groupBy: TOptional<import("@sinclair/typebox").TUnion<[import("@sinclair/typebox").TUnsafe<"conversation" | "day" | "model" | "origin" | "provider" | "user" | "workspace">, import("@sinclair/typebox").TArray<import("@sinclair/typebox").TUnsafe<"conversation" | "day" | "model" | "origin" | "provider" | "user" | "workspace">>]>>;
-    stackBy: TOptional<import("@sinclair/typebox").TUnsafe<"model" | "origin" | "provider" | "user" | "workspace">>;
+    groupBy: TOptional<import("@sinclair/typebox").TUnion<[import("@sinclair/typebox").TUnsafe<"conversation" | "day" | "label" | "model" | "origin" | "provider" | "user" | "workspace">, import("@sinclair/typebox").TArray<import("@sinclair/typebox").TUnsafe<"conversation" | "day" | "label" | "model" | "origin" | "provider" | "user" | "workspace">>]>>;
+    stackBy: TOptional<import("@sinclair/typebox").TUnsafe<"label" | "model" | "origin" | "provider" | "user" | "workspace">>;
+    labelKey: TOptional<import("@sinclair/typebox").TString>;
     workspaceId: TOptional<import("@sinclair/typebox").TString>;
     userId: TOptional<import("@sinclair/typebox").TString>;
     model: TOptional<import("@sinclair/typebox").TString>;
     origin: TOptional<import("@sinclair/typebox").TUnsafe<"chat" | "direct" | "system" | "task">>;
-    toolGroupBy: TOptional<import("@sinclair/typebox").TUnsafe<"client" | "meter" | "origin" | "server" | "user" | "workspace">>;
+    toolGroupBy: TOptional<import("@sinclair/typebox").TUnsafe<"client" | "label" | "meter" | "origin" | "server" | "user" | "workspace">>;
+    toolLabelKey: TOptional<import("@sinclair/typebox").TString>;
+    labels: TOptional<import("@sinclair/typebox").TRecord<import("@sinclair/typebox").TString, import("@sinclair/typebox").TString>>;
 }>;
 export type UsageReportInput = Static<typeof UsageReportInput>;
 export type UsageGroupBy = (typeof USAGE_GROUP_BYS)[number];
@@ -108,8 +112,6 @@ export declare const UsageBreakdownEntry: import("@sinclair/typebox").TObject<{
 }>;
 export type UsageBreakdownEntry = Static<typeof UsageBreakdownEntry>;
 export declare const UsageToolEntry: import("@sinclair/typebox").TObject<{
-    key: TOptional<import("@sinclair/typebox").TUnion<[import("@sinclair/typebox").TString, import("@sinclair/typebox").TNull]>>;
-    server: import("@sinclair/typebox").TString;
     meter: import("@sinclair/typebox").TString;
     unit: import("@sinclair/typebox").TString;
     quantity: import("@sinclair/typebox").TString;
@@ -119,19 +121,27 @@ export declare const UsageToolEntry: import("@sinclair/typebox").TObject<{
     }>>;
     entries: import("@sinclair/typebox").TInteger;
     unpricedEntries: import("@sinclair/typebox").TInteger;
+    server: import("@sinclair/typebox").TString;
+    connector: TOptional<import("@sinclair/typebox").TString>;
+    title: import("@sinclair/typebox").TString;
+    key: TOptional<import("@sinclair/typebox").TUnion<[import("@sinclair/typebox").TString, import("@sinclair/typebox").TNull]>>;
 }>;
 export type UsageToolEntry = Static<typeof UsageToolEntry>;
 export declare const UsageToolServer: import("@sinclair/typebox").TObject<{
-    server: import("@sinclair/typebox").TString;
     entries: import("@sinclair/typebox").TInteger;
+    server: import("@sinclair/typebox").TString;
+    connector: TOptional<import("@sinclair/typebox").TString>;
+    title: import("@sinclair/typebox").TString;
 }>;
 export type UsageToolServer = Static<typeof UsageToolServer>;
 export declare const UsageToolCalls: import("@sinclair/typebox").TObject<{
-    key: TOptional<import("@sinclair/typebox").TUnion<[import("@sinclair/typebox").TString, import("@sinclair/typebox").TNull]>>;
-    server: import("@sinclair/typebox").TString;
     calls: import("@sinclair/typebox").TInteger;
     failed: import("@sinclair/typebox").TInteger;
     reported: import("@sinclair/typebox").TInteger;
+    server: import("@sinclair/typebox").TString;
+    connector: TOptional<import("@sinclair/typebox").TString>;
+    title: import("@sinclair/typebox").TString;
+    key: TOptional<import("@sinclair/typebox").TUnion<[import("@sinclair/typebox").TString, import("@sinclair/typebox").TNull]>>;
 }>;
 export type UsageToolCalls = Static<typeof UsageToolCalls>;
 export declare const UsageReportOutput: import("@sinclair/typebox").TObject<{
@@ -163,8 +173,6 @@ export declare const UsageReportOutput: import("@sinclair/typebox").TObject<{
         cacheHitRate: TOptional<import("@sinclair/typebox").TNumber>;
     }>;
     tools: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
-        key: TOptional<import("@sinclair/typebox").TUnion<[import("@sinclair/typebox").TString, import("@sinclair/typebox").TNull]>>;
-        server: import("@sinclair/typebox").TString;
         meter: import("@sinclair/typebox").TString;
         unit: import("@sinclair/typebox").TString;
         quantity: import("@sinclair/typebox").TString;
@@ -174,17 +182,25 @@ export declare const UsageReportOutput: import("@sinclair/typebox").TObject<{
         }>>;
         entries: import("@sinclair/typebox").TInteger;
         unpricedEntries: import("@sinclair/typebox").TInteger;
+        server: import("@sinclair/typebox").TString;
+        connector: TOptional<import("@sinclair/typebox").TString>;
+        title: import("@sinclair/typebox").TString;
+        key: TOptional<import("@sinclair/typebox").TUnion<[import("@sinclair/typebox").TString, import("@sinclair/typebox").TNull]>>;
     }>>;
     servers: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
-        server: import("@sinclair/typebox").TString;
         entries: import("@sinclair/typebox").TInteger;
+        server: import("@sinclair/typebox").TString;
+        connector: TOptional<import("@sinclair/typebox").TString>;
+        title: import("@sinclair/typebox").TString;
     }>>;
     calls: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
-        key: TOptional<import("@sinclair/typebox").TUnion<[import("@sinclair/typebox").TString, import("@sinclair/typebox").TNull]>>;
-        server: import("@sinclair/typebox").TString;
         calls: import("@sinclair/typebox").TInteger;
         failed: import("@sinclair/typebox").TInteger;
         reported: import("@sinclair/typebox").TInteger;
+        server: import("@sinclair/typebox").TString;
+        connector: TOptional<import("@sinclair/typebox").TString>;
+        title: import("@sinclair/typebox").TString;
+        key: TOptional<import("@sinclair/typebox").TUnion<[import("@sinclair/typebox").TString, import("@sinclair/typebox").TNull]>>;
     }>>;
     models: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
         /** The model string with its provider prefix and date suffix stripped. */
@@ -206,6 +222,7 @@ export declare const UsageReportOutput: import("@sinclair/typebox").TObject<{
         llmCalls: import("@sinclair/typebox").TInteger;
         cacheHitRate: TOptional<import("@sinclair/typebox").TNumber>;
     }>>;
+    labelKeys: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TString>;
     breakdown: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
         key: import("@sinclair/typebox").TString;
         tokens: import("@sinclair/typebox").TObject<{
@@ -229,7 +246,7 @@ export declare const UsageReportOutput: import("@sinclair/typebox").TObject<{
         cacheHitRate: TOptional<import("@sinclair/typebox").TNumber>;
         stack: TOptional<import("@sinclair/typebox").TRecord<import("@sinclair/typebox").TString, import("@sinclair/typebox").TNumber>>;
     }>>;
-    breakdowns: import("@sinclair/typebox").TObject<Record<"conversation" | "day" | "model" | "origin" | "provider" | "user" | "workspace", TOptional<import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
+    breakdowns: import("@sinclair/typebox").TObject<Record<"conversation" | "day" | "label" | "model" | "origin" | "provider" | "user" | "workspace", TOptional<import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
         key: import("@sinclair/typebox").TString;
         tokens: import("@sinclair/typebox").TObject<{
             /** Non-cached input tokens. */
@@ -252,7 +269,7 @@ export declare const UsageReportOutput: import("@sinclair/typebox").TObject<{
         cacheHitRate: TOptional<import("@sinclair/typebox").TNumber>;
         stack: TOptional<import("@sinclair/typebox").TRecord<import("@sinclair/typebox").TString, import("@sinclair/typebox").TNumber>>;
     }>>>>>;
-    truncatedBreakdowns: TOptional<import("@sinclair/typebox").TObject<Record<"conversation" | "day" | "model" | "origin" | "provider" | "user" | "workspace", TOptional<import("@sinclair/typebox").TObject<{
+    truncatedBreakdowns: TOptional<import("@sinclair/typebox").TObject<Record<"conversation" | "day" | "label" | "model" | "origin" | "provider" | "user" | "workspace", TOptional<import("@sinclair/typebox").TObject<{
         returned: import("@sinclair/typebox").TInteger;
         total: import("@sinclair/typebox").TInteger;
     }>>>>>;

@@ -1,5 +1,14 @@
 import { dirname, join, resolve } from "node:path";
-import { paths, setEnvLines } from "./compose.ts";
+import {
+  AGENT_SERVICE,
+  AGENT_SERVICE_RUNTIME,
+  hasAgentService,
+  imageTag,
+  paths,
+  serviceContainers,
+  setEnvLines,
+  usesAgentService,
+} from "./compose.ts";
 import type { Deps } from "./deps.ts";
 import { bootout, bootstrap, type LoginItem, loginItem, plist, printed } from "./login-item.ts";
 import { CliError, type ErrorCode } from "./result.ts";
@@ -41,7 +50,8 @@ export const AGENT_RUNTIME_ENV = {
   configDir: "NB_AGENT_WORKER_CONFIG_DIR",
 } as const;
 
-export type AgentRuntimeName = "native" | SubscriptionRuntime;
+/** `none`: `.env` names no worker on this machine, so the runtime takes the one Compose names. */
+export type AgentRuntimeName = "none" | SubscriptionRuntime;
 
 /** `<home>/agent-worker.json`: the installed worker, so a later run can find and remove it. */
 interface WorkerRecord {
@@ -71,9 +81,31 @@ export interface WorkerState {
 }
 
 export interface AgentRuntimeState {
-  name: AgentRuntimeName;
-  /** The worker that serves it; null for native, which needs none. */
+  /**
+   * `nimblebrain-agent` when the turns run on the release's own agent service
+   * (`agent_service`), which needs no worker on this machine.
+   */
+  name: AgentRuntimeName | typeof AGENT_SERVICE_RUNTIME;
+  /** The worker on this machine that serves it; null for none and the agent service. */
   worker: WorkerState | null;
+}
+
+/**
+ * The agent worker the release's Compose file runs beside the runtime (its
+ * `agent` service). Compose starts and stops it with the runtime; the CLI only
+ * reports it.
+ */
+export interface AgentServiceState {
+  /** Whether the runtime's turns run on it, rather than on a subscription's worker. */
+  in_use: boolean;
+  running: boolean;
+  /** Compose's state (running, exited, restarting, …), `missing` with no container, `unknown` when Compose did not answer. */
+  state: string;
+  /** Its health check: healthy, unhealthy or starting; null without one. */
+  health: string | null;
+  image: string | null;
+  /** The image's tag, the agent's release. */
+  tag: string | null;
 }
 
 export const workerPaths = (home: string) => ({
@@ -151,7 +183,7 @@ export function agentRuntimeOf(envText: string): {
   configDir?: string;
 } {
   const name = envText.match(/^NB_AGENT_RUNTIME=(\S*)\r?$/m)?.[1];
-  if (name !== "claude-code" && name !== "codex") return { name: "native" };
+  if (name !== "claude-code" && name !== "codex") return { name: "none" };
   const url = envText.match(/^NB_AGENT_RUNTIME_URL=(\S*)\r?$/m)?.[1] ?? "";
   const port = Number(url.match(/^https?:\/\/[^/]+:(\d+)\//)?.[1]);
   // Only Codex runs a model chosen at `use`. A Claude model left from an older
@@ -197,8 +229,15 @@ async function answers(deps: Deps, port: number): Promise<boolean> {
 
 /** The agent runtime the install's `.env` names, and whether its worker answers. */
 export async function agentRuntimeState(deps: Deps, home: string): Promise<AgentRuntimeState> {
-  const { name, port } = agentRuntimeOf((await deps.readText(paths(home).env)) ?? "");
-  if (name === "native") return { name, worker: null };
+  const envText = (await deps.readText(paths(home).env)) ?? "";
+  const { name, port } = agentRuntimeOf(envText);
+  if (name === "none") {
+    const composeText = (await deps.readText(paths(home).compose)) ?? "";
+    return {
+      name: usesAgentService(composeText, envText) ? AGENT_SERVICE_RUNTIME : name,
+      worker: null,
+    };
+  }
   const record = await readRecord(deps, home);
   const at = port ?? record?.port;
   const running = at !== undefined && (await answers(deps, at));
@@ -213,6 +252,34 @@ export async function agentRuntimeState(deps: Deps, home: string): Promise<Agent
       log: workerPaths(home).log,
       login_item: item?.path ?? null,
     },
+  };
+}
+
+/**
+ * The release's agent service and its container, or null when the installed
+ * Compose file runs none (a release from before it shipped one). Asks Compose
+ * only then, so an install without one runs no Compose call here.
+ */
+export async function agentServiceState(
+  deps: Deps,
+  home: string,
+): Promise<AgentServiceState | null> {
+  const composeText = (await deps.readText(paths(home).compose)) ?? "";
+  if (!hasAgentService(composeText)) return null;
+  const in_use = usesAgentService(composeText, (await deps.readText(paths(home).env)) ?? "");
+  const containers = await serviceContainers(deps, home);
+  const c = containers?.get(AGENT_SERVICE);
+  if (!c) {
+    const state = containers ? "missing" : "unknown";
+    return { in_use, running: false, state, health: null, image: null, tag: null };
+  }
+  return {
+    in_use,
+    running: c.state === "running",
+    state: c.state,
+    health: c.health,
+    image: c.image,
+    tag: imageTag(c.image),
   };
 }
 
@@ -547,7 +614,7 @@ export async function restartWorker(deps: Deps, home: string): Promise<void> {
   const { name, port, model, configDir } = agentRuntimeOf(
     (await deps.readText(paths(home).env)) ?? "",
   );
-  if (name === "native") return;
+  if (name === "none") return;
   const env = workerEnv(deps, name, configDir);
   const account = await preflight(deps, name, env);
   await startWorker(deps, home, name, port ?? WORKER_PORTS[name], account.plan, model, env);
@@ -585,7 +652,7 @@ export function useEnv(deps: Deps, runtime: SubscriptionRuntime): NodeJS.Process
 /**
  * Points the install's `.env` at `runtime`'s worker on `port` with its turn
  * `model` and the login folder this shell names (empty for the default), or at
- * the native engine.
+ * none, which leaves the runtime on the worker Compose names.
  */
 export async function writeAgentRuntime(
   deps: Deps,
@@ -596,7 +663,7 @@ export async function writeAgentRuntime(
 ): Promise<void> {
   const p = paths(home);
   const values =
-    runtime === "native" || port === undefined
+    runtime === "none" || port === undefined
       ? {
           [AGENT_RUNTIME_ENV.runtime]: "",
           [AGENT_RUNTIME_ENV.url]: "",

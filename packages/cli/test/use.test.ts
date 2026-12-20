@@ -265,7 +265,7 @@ describe("use api", () => {
     expect(body).toEqual({
       ok: true,
       model_source: { source: "api", label: "an API key (anthropic)", model: null },
-      agent_runtime: { name: "native", worker: null },
+      agent_runtime: { name: "nimblebrain-agent", worker: null },
       provider: "anthropic",
     });
     expect(m.workers.size).toBe(0);
@@ -324,7 +324,7 @@ describe("use local", () => {
         label: "a local model (nimblebrain-gemma4-e4b) through Ollama",
         model: null,
       },
-      agent_runtime: { name: "native", worker: null },
+      agent_runtime: { name: "nimblebrain-agent", worker: null },
       local_model: "nimblebrain-gemma4-e4b",
     });
     expect(m.workers.size).toBe(0);
@@ -558,7 +558,7 @@ describe("the worker across the install's life", () => {
   test("status reports the runtime and whether its worker runs", async () => {
     const m = mac();
     expect((await json(["status"], m)).body.agent_runtime).toEqual({
-      name: "native",
+      name: "nimblebrain-agent",
       worker: null,
     });
     await json(["use", "claude"], m);
@@ -594,7 +594,7 @@ describe("the worker across the install's life", () => {
     expect(body.agent_runtime.worker.running).toBe(true);
   });
 
-  test("up leaves a running worker, and starts none on native", async () => {
+  test("up leaves a running worker, and starts none when .env names none", async () => {
     const m = mac();
     await json(["up"], m);
     expect(m.spawned).toEqual([]);

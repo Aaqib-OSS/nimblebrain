@@ -2,7 +2,7 @@
  * Canonical token-usage shape — used by engine, runtime, conversation
  * events, storage, and cost computation.
  *
- * Provider-aligned with AI SDK V4 (LanguageModelV4Usage):
+ * Aligned with what a model call reports (`ModelUsage`):
  *   inputTokens  = grand total of input-side tokens
  *                = noCache + cacheRead + cacheWrite
  *   outputTokens = grand total of output-side tokens
@@ -16,7 +16,7 @@
  * compiler enforces that callers supply the full struct, which is what
  * keeps cost computation from silently dropping a field.
  */
-import type { LanguageModelV4Usage } from "@ai-sdk/provider";
+import type { ModelUsage } from "../conversation/message.ts";
 
 /**
  * Who a priced LLM call was made on behalf of, as distinct from *which slot*
@@ -148,11 +148,17 @@ export interface ModelUsageLedgerEntry {
    */
   runId?: string;
   /**
-   * The agent runtime that reported this usage, when it was not the native
-   * engine. Such a line is the agent's own count of its model calls, not one
-   * NimbleBrain measured (ADR-0056).
+   * The agent runtime that reported this usage, when its agent reports its
+   * own (`RuntimeCapabilities.usage: "reported"`). Such a line is the agent's
+   * count of its model calls, not one NimbleBrain measured (ADR-0056).
    */
   runtime?: string;
+  /**
+   * The labels of the run that produced this line (`RunSpec.labels`), as its
+   * source named them. Absent when the run carried none, and on every line
+   * outside a run (a chat, a door's call).
+   */
+  labels?: Record<string, string>;
   /** Resolved unit prices. Absent when the catalog did not know the model. */
   rates?: UsageRates;
 }
@@ -188,6 +194,27 @@ export interface ToolUsageItem {
 }
 
 /**
+ * What one run's tool calls reported using, summed per (server, meter, unit,
+ * cost currency): `quantity` and `cost.amount` are exact decimal sums of the
+ * entries' strings, never through a float, and never across a unit or a
+ * currency. A row with no `cost` sums the entries that carried none.
+ */
+export interface RunToolUsage {
+  /** The tool source the calls went to: the connector's server name. */
+  server: string;
+  meter: string;
+  unit: ToolUsageUnit;
+  /** A non-negative decimal string. */
+  quantity: string;
+  /** What the provider said the entries cost, in one ISO 4217 currency. */
+  cost?: { amount: string; unit: string };
+  /** How many report entries were summed into the row. */
+  entries: number;
+  /** How many of them carried no cost. */
+  unpricedEntries: number;
+}
+
+/**
  * One entry of a tool call's usage report, as written to the durable ledger:
  * the entry as the server sent it, where the call came from, and the
  * attribution a model call's line carries. One line per entry.
@@ -201,8 +228,21 @@ export interface ToolUsageLedgerEntry {
   workspaceId: string;
   conversationId?: string;
   runId?: string;
+  /**
+   * The labels of the run that produced this line (`RunSpec.labels`), as its
+   * source named them. Absent when the run carried none, and on every line
+   * outside a run (a chat, a door's call).
+   */
+  labels?: Record<string, string>;
   /** The tool source the call went to: the connector's server name. */
   server: string;
+  /**
+   * The connector's catalog id, when it is a catalog entry's server: stamped
+   * when the line is written, since its install record may be gone by the time
+   * the line is read. Usage groups by it across installs. Absent for a custom
+   * connector.
+   */
+  connector?: string;
   /** The tool's bare name on that server. */
   tool: string;
   meter: string;
@@ -230,8 +270,21 @@ export interface CallLedgerEntry {
   workspaceId: string;
   conversationId?: string;
   runId?: string;
+  /**
+   * The labels of the run that produced this line (`RunSpec.labels`), as its
+   * source named them. Absent when the run carried none, and on every line
+   * outside a run (a chat, a door's call).
+   */
+  labels?: Record<string, string>;
   /** The tool source the call went to: the connector's server name. */
   server: string;
+  /**
+   * The connector's catalog id, when it is a catalog entry's server: stamped
+   * when the line is written, since its install record may be gone by the time
+   * the line is read. Usage groups by it across installs. Absent for a custom
+   * connector.
+   */
+  connector?: string;
   /** The tool's bare name on that server. */
   tool: string;
   /** Whether the call succeeded: false for an `isError` result or a thrown call. */
@@ -275,7 +328,7 @@ export interface TokenUsage {
  * issue raw `doGenerate` with no breakpoints, so `cacheWriteTokens` is ~0); the
  * engine layers the 1h split on top of this for the main loop.
  */
-export function tokenUsageFromV4(usage: LanguageModelV4Usage): TokenUsage {
+export function tokenUsageFromV4(usage: ModelUsage): TokenUsage {
   return {
     inputTokens: usage.inputTokens.total ?? 0,
     outputTokens: usage.outputTokens.total ?? 0,

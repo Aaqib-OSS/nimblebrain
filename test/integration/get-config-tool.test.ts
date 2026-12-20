@@ -2,14 +2,14 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { extractText } from "../../src/engine/content-helpers.ts";
 import { DEV_IDENTITY } from "../../src/identity/providers/dev.ts";
 import { PROVIDER_DEFAULT_MODEL } from "../../src/model/default-model.ts";
+import { extractText } from "../../src/run/content-helpers.ts";
 import { runWithRequestContext } from "../../src/runtime/request-context.ts";
 import { Runtime } from "../../src/runtime/runtime.ts";
 import { createCoreToolDefs } from "../../src/tools/core-source.ts";
+import { onScriptedAgent } from "../helpers/acp/scripted-model-agent.ts";
 import { asDevUser, devProvider } from "../helpers/dev-provider.ts";
-import { createEchoModel } from "../helpers/echo-model.ts";
 import { makeInProcessSource } from "../helpers/in-process-source.ts";
 
 const testDir = join(tmpdir(), `nimblebrain-get-config-${Date.now()}`);
@@ -23,7 +23,7 @@ async function makeRuntime(overrides?: Record<string, unknown>): Promise<Runtime
   mkdirSync(workDir, { recursive: true });
   return Runtime.start({
     identityProvider: devProvider,
-    languageModel: createEchoModel(),
+    ...onScriptedAgent(),
     providers: { anthropic: {} },
     workDir,
     logging: { disabled: true },

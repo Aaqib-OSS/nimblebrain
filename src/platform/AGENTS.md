@@ -84,7 +84,8 @@ Cursor, or any other MCP client. That's a regression.
 Every tool's `inputSchema` is a fully typed JSON Schema. The lint enforces:
 
 - Top-level `inputSchema.type === "object"` with `properties` declared.
-- Every nested property of type `"object"` declares `properties`.
+- Every nested property of type `"object"` declares `properties`, or is a
+  map with typed values (`Type.Record`, which compiles to `patternProperties`).
 - Every property of type `"array"` declares `items`.
 
 Beyond what the lint catches, you SHOULD also:
@@ -298,7 +299,7 @@ Rules for an output schema:
   because a stored entry may lack it.
 - **Enums use `StringEnum` / `NumberEnum`**, since the schema goes out over the
   wire (`schemas/_shared.ts`).
-- **The engine never sends it to the model.** The model reads `content`, so
+- **The runtime never sends it to the model.** The model reads `content`, so
   `content` must carry what the model needs (`renderRead` in the skills app).
 
 `test/unit/platform/schema-shape.test.ts` requires an output schema on every

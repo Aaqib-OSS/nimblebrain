@@ -9,8 +9,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runKeyRoutes } from "../../src/api/routes/run-keys.ts";
-import type { RunKeySetResponse, WellKnownErrorBody } from "../../src/api/schemas/responses.ts";
+import type { RunKeySetResponse } from "../../src/api/schemas/responses.ts";
 import { type ServerHandle, startServer } from "../../src/api/server.ts";
 import { publicOrigin } from "../../src/oauth/public-origin.ts";
 import {
@@ -19,8 +18,8 @@ import {
   RUN_KEY_SET_PATH,
 } from "../../src/runtime/run-key.ts";
 import { Runtime } from "../../src/runtime/runtime.ts";
+import { onScriptedAgent } from "../helpers/acp/scripted-model-agent.ts";
 import { devProvider } from "../helpers/dev-provider.ts";
-import { createEchoModel } from "../helpers/echo-model.ts";
 import { readJson } from "../helpers/http.ts";
 import { runKeyJwk, runKeyRingValue, verifyAsGateway } from "../helpers/run-key.ts";
 
@@ -43,7 +42,7 @@ beforeAll(async () => {
   });
   runtime = await Runtime.start({
     identityProvider: devProvider,
-    languageModel: createEchoModel(),
+    ...onScriptedAgent(),
     logging: { disabled: true },
     workDir: testDir,
     runs: { maxRunDurationMs: 120_000 },
@@ -90,10 +89,4 @@ test("a credential the runtime mints verifies against the served set", async () 
   expect(claims.sub).toBe("run_1");
   // The installation's run ceiling, plus the leeway, bounds the lifetime.
   expect(claims.exp).toBe(Math.ceil((now + 120_000 + 60_000) / 1000));
-});
-
-test("an installation with no run key answers 404", async () => {
-  const res = await runKeyRoutes({ getRunKey: () => null }).request(RUN_KEY_SET_PATH);
-  expect(res.status).toBe(404);
-  expect((await readJson<WellKnownErrorBody>(res)).error).toBe("not_found");
 });

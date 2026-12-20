@@ -6,8 +6,8 @@
 
 import { Client, type JSONRPCMessage, type Transport } from "@modelcontextprotocol/client";
 import type { ContentBlock } from "@modelcontextprotocol/server";
-import type { ToolCall, ToolResult, ToolRouter, ToolSchema } from "../../../src/engine/types.ts";
 import type { McpChannel } from "../../../src/execution/tool-projection.ts";
+import type { ToolCall, ToolResult, ToolRouter, ToolSchema } from "../../../src/run/types.ts";
 
 /** An MCP server the agent was given, and how to reach it. */
 export interface ReachableMcpServer {
@@ -66,6 +66,11 @@ export function channelMcpServer(name: string, channel: McpChannel): ReachableMc
 }
 
 export interface McpToolRouter extends ToolRouter {
+  /** `_meta`, when given, rides the `tools/call` request as an agent's would. */
+  execute(
+    call: ToolCall & { _meta?: Record<string, unknown> },
+    signal?: AbortSignal,
+  ): Promise<ToolResult>;
   close(): Promise<void>;
 }
 

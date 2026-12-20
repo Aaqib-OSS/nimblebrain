@@ -18,7 +18,15 @@ import { log } from "../observability/log.ts";
 import { ContractToolError } from "../plugins/contract-answers.ts";
 import type { FilesHost, OpenUpload, OwnerScope } from "./host.ts";
 import { humanSize } from "./human-size.ts";
-import { bareType, GENERIC_BINARY, IMAGE_TYPES, isAllowedType, PDF_TYPE } from "./mime.ts";
+import {
+  bareType,
+  GENERIC_BINARY,
+  IMAGE_TYPES,
+  isAllowedType,
+  isTableType,
+  LEGACY_EXCEL_TYPE,
+  PDF_TYPE,
+} from "./mime.ts";
 import type { ContentPart, FileRecord, FileReference } from "./types.ts";
 import { fileIdToUri } from "./uri.ts";
 
@@ -38,10 +46,16 @@ export interface IntakeLimits {
   maxTotalSize: number;
 }
 
-/** The type the intake records a body under: as sent, or `application/octet-stream` when none was. */
-export function intakeType(file: Pick<IntakeBody, "mimeType">): string {
+/**
+ * The type the intake records a body under: as sent, or `application/octet-stream` when none
+ * was. A `.csv` sent as a legacy Excel workbook is `text/csv`: that type says which program
+ * opens the file on the sender's machine, and the name says what it is.
+ */
+export function intakeType(file: Pick<IntakeBody, "filename" | "mimeType">): string {
   const sent = file.mimeType.trim();
-  return sent === "" ? GENERIC_BINARY : sent;
+  if (sent === "") return GENERIC_BINARY;
+  if (bareType(sent) === LEGACY_EXCEL_TYPE && /\.csv$/i.test(file.filename)) return "text/csv";
+  return sent;
 }
 
 /** What one body is checked against before any upload opens: host configuration. */
@@ -248,52 +262,84 @@ export async function takeInTurn(
 export const TRUNCATED_NOTE = "\n[Text truncated: call files__read for the rest.]";
 
 /**
+ * Appended to a table's text when it is shown as a preview. It names what
+ * answers a question about the rows, never a tool or a plugin, and gives no row
+ * count, because `read` answers the host none.
+ */
+export function tablePreviewNote(fileId: string): string {
+  return (
+    "\n[Preview: the first rows of a larger table. The rest is not shown, so a total or a count " +
+    "taken from this text is wrong. To total, filter, group or compare the rows, search your " +
+    `tools for one that queries datasets and give it ${fileIdToUri(fileId)}.]`
+  );
+}
+
+/**
  * The model's view of a turn's attachments (§10.3): an image or a PDF travels
  * as a `resource_link` to its URI; any other file's text comes from the
  * plugin's `read` as `host`, walled to the uploader, bounded by `maxBytes`. A
  * file with no text is named, with a hint to read it.
+ *
+ * With `tablePreviewBytes`, which the host passes while a tool that queries
+ * tables is bound, a table is read for no more than that, and one that does not
+ * fit is followed by {@link tablePreviewNote} in place of the pointer back at
+ * `files__read`, which would answer the same preview.
  */
 export async function attachmentParts(
   host: FilesHost,
   scope: OwnerScope,
   records: readonly FileRecord[],
   maxBytes: number,
+  tablePreviewBytes?: number,
 ): Promise<{ contentParts: ContentPart[]; fileRefs: FileReference[] }> {
   const contentParts: ContentPart[] = [];
   const fileRefs: FileReference[] = [];
   for (const file of records) {
     const bare = bareType(file.mimeType);
-    let extracted = false;
-    if (IMAGE_TYPES.has(bare) || bare === PDF_TYPE) {
-      contentParts.push({
-        type: "resource_link",
-        uri: fileIdToUri(file.id),
-        mimeType: file.mimeType,
-        name: file.filename,
-      });
-    } else {
-      const read = await host.read(scope, file.id, maxBytes).catch(() => null);
-      const label = `${file.filename} (${file.id}, ${humanSize(file.size)})`;
-      if (read && typeof read.extractedText === "string") {
-        extracted = true;
-        contentParts.push({
-          type: "text",
-          text: `--- Attached: ${label} ---\n${read.extractedText}${read.truncated ? TRUNCATED_NOTE : ""}`,
-        });
-      } else {
-        contentParts.push({
-          type: "text",
-          text: `--- Attached: ${label} — binary file, use files__read to access ---`,
-        });
-      }
-    }
+    const linked = IMAGE_TYPES.has(bare) || bare === PDF_TYPE;
+    const text = linked ? null : await attachedText(host, scope, file, maxBytes, tablePreviewBytes);
+    contentParts.push(
+      text
+        ? { type: "text", text: text.text }
+        : {
+            type: "resource_link",
+            uri: fileIdToUri(file.id),
+            mimeType: file.mimeType,
+            name: file.filename,
+          },
+    );
     fileRefs.push({
       id: file.id,
       filename: file.filename,
       mimeType: file.mimeType,
       size: file.size,
-      extracted,
+      extracted: text?.extracted ?? false,
     });
   }
   return { contentParts, fileRefs };
+}
+
+/** One attachment's text as the model reads it, and whether the file had any. */
+async function attachedText(
+  host: FilesHost,
+  scope: OwnerScope,
+  file: FileRecord,
+  maxBytes: number,
+  tablePreviewBytes: number | undefined,
+): Promise<{ text: string; extracted: boolean }> {
+  const preview = tablePreviewBytes !== undefined && isTableType(file.mimeType);
+  const bound = preview ? Math.min(maxBytes, tablePreviewBytes) : maxBytes;
+  const read = await host.read(scope, file.id, bound).catch(() => null);
+  const label = `${file.filename} (${file.id}, ${humanSize(file.size)})`;
+  if (!read || typeof read.extractedText !== "string") {
+    return {
+      text: `--- Attached: ${label} — binary file, use files__read to access ---`,
+      extracted: false,
+    };
+  }
+  const cut = preview ? tablePreviewNote(file.id) : TRUNCATED_NOTE;
+  return {
+    text: `--- Attached: ${label} ---\n${read.extractedText}${read.truncated ? cut : ""}`,
+    extracted: true,
+  };
 }

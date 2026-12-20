@@ -6,8 +6,8 @@ import type { ApiErrorBody, UploadResourceResponse } from "../../src/api/schemas
 import { type ServerHandle, startServer } from "../../src/api/server.ts";
 import { DEV_IDENTITY } from "../../src/identity/providers/dev.ts";
 import { Runtime } from "../../src/runtime/runtime.ts";
+import { onScriptedAgent } from "../helpers/acp/scripted-model-agent.ts";
 import { devProvider } from "../helpers/dev-provider.ts";
-import { createEchoModel } from "../helpers/echo-model.ts";
 import { readJson } from "../helpers/http.ts";
 import { provisionTestWorkspace, TEST_WORKSPACE_ID } from "../helpers/test-workspace.ts";
 
@@ -24,7 +24,7 @@ beforeAll(async () => {
   mkdirSync(testDir, { recursive: true });
   runtime = await Runtime.start({
     identityProvider: devProvider,
-    languageModel: createEchoModel(),
+    ...onScriptedAgent(),
     logging: { disabled: true },
     workDir: testDir,
     files: {
@@ -164,6 +164,21 @@ describe("POST /v1/workspaces/:wsId/resources", () => {
     const body = await readJson<ApiErrorBody>(res);
     expect(body.error).toBe("file_upload_error");
     expect((body.details?.errors as string[] | undefined)?.[0]).toContain("disallowed type");
+  });
+
+  it("stores a .csv a browser on Windows typed as a legacy Excel workbook, as text/csv", async () => {
+    const form = new FormData();
+    const csv = new Blob(["site,amount\nNorth,12.50\n"], { type: "application/vnd.ms-excel" });
+    form.append("file", csv, "ledger.csv");
+
+    const res = await fetch(`${baseUrl}/v1/workspaces/${TEST_WORKSPACE_ID}/resources`, {
+      method: "POST",
+      body: form,
+    });
+    expect(res.status).toBe(200);
+    const body = await readJson<UploadResourceResponse>(res);
+    expect(body.files[0]?.filename).toBe("ledger.csv");
+    expect(body.files[0]?.mimeType).toBe("text/csv");
   });
 
   it("rejects a multipart request with no files", async () => {

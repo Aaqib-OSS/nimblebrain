@@ -52,6 +52,22 @@ describe("checks before any upload opens", () => {
     expect(fileRefusal(body("a.md", "x", "Text/Markdown; charset=utf-8"), checks)).toBeNull();
   });
 
+  test("a .csv sent as a legacy Excel workbook, as a browser on Windows sends it, is text/csv", () => {
+    const excel = "application/vnd.ms-excel";
+    expect(fileRefusal(body("ledger.csv", "a,b", excel), checks)).toBeNull();
+    expect(
+      fileRefusal(body("LEDGER.CSV", "a,b", "Application/VND.MS-Excel; x=1"), checks),
+    ).toBeNull();
+    expect(fileRefusal(body("book.xls", "x", excel), checks)).toContain(
+      `disallowed type: ${excel}`,
+    );
+    expect(fileRefusal(body("csv", "x", excel), checks)).toContain(`disallowed type: ${excel}`);
+    const noCsv = { maxFileSize: 10, allowedTypes: ["text/plain"] };
+    expect(fileRefusal(body("ledger.csv", "a,b", excel), noCsv)).toContain(
+      "disallowed type: text/csv",
+    );
+  });
+
   test("the allowlist is the host's configuration, compared bare and case-insensitively", () => {
     const only = { maxFileSize: 10, allowedTypes: ["Text/Plain", "video/mp4"] };
     expect(fileRefusal(body("a.mp4", "x", "video/mp4"), only)).toBeNull();
@@ -79,6 +95,16 @@ describe("takeInFile", () => {
         source: "app",
         tags: ["t"],
       },
+    });
+  });
+
+  test("a .csv sent as a legacy Excel workbook is begun as text/csv", async () => {
+    const files = createFakeFilesHost();
+    const sent = body("ledger.csv", "a,b\n1,2\n", "application/vnd.ms-excel");
+    await takeInFile(files, SCOPE, sent, { source: "chat" });
+    expect(files.calls[0]).toMatchObject({
+      tool: "begin_upload",
+      args: { filename: "ledger.csv", mimeType: "text/csv" },
     });
   });
 
@@ -263,5 +289,38 @@ describe("attachmentParts", () => {
     expect(contentParts[2]).toMatchObject({ type: "resource_link", uri: `files://${pdf.id}` });
     expect((contentParts[3] as { text: string }).text).toContain("binary file");
     expect(fileRefs.map((r) => r.extracted)).toEqual([true, false, false, false]);
+  });
+
+  test("with a table preview bound, a table is read for no more than it and says where to query", async () => {
+    const files = createFakeFilesHost();
+    const rows = "site,amount\nNorth,1\nSouth,2\n";
+    const csv = files.seed(SCOPE, { filename: "gl.csv", mimeType: "text/csv", body: rows });
+    const small = files.seed(SCOPE, { filename: "s.csv", mimeType: "text/csv", body: "a,b\n" });
+    const note = files.seed(SCOPE, { filename: "n.md", mimeType: "text/markdown", body: rows });
+    files.texts.set(csv.id, rows);
+    files.texts.set(small.id, "a,b\n");
+    files.texts.set(note.id, rows);
+    const { contentParts } = await attachmentParts(files, SCOPE, [csv, small, note], 1_000, 12);
+    const reads = files.calls.filter((c) => c.tool === "read").map((c) => c.args);
+    expect(reads).toEqual([
+      { id: csv.id, maxBytes: 12 },
+      { id: small.id, maxBytes: 12 },
+      { id: note.id, maxBytes: 1_000 },
+    ]);
+    const [table, fits, text] = contentParts.map((p) => (p as { text: string }).text);
+    expect(table).toContain("search your tools for one that queries datasets");
+    expect(table).toContain(`files://${csv.id}`);
+    // It would answer the same preview, so the table is never pointed back at it.
+    expect(table).not.toContain("files__read");
+    expect(fits).not.toContain("Preview");
+    expect(text).not.toContain("Preview");
+  });
+
+  test("the preview bound never raises the host's own text bound", async () => {
+    const files = createFakeFilesHost();
+    const csv = files.seed(SCOPE, { filename: "gl.csv", mimeType: "text/csv", body: "x" });
+    files.texts.set(csv.id, "site,amount\n");
+    await attachmentParts(files, SCOPE, [csv], 5, 8_192);
+    expect(files.calls.find((c) => c.tool === "read")?.args).toEqual({ id: csv.id, maxBytes: 5 });
   });
 });

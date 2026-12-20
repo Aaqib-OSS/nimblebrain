@@ -20,17 +20,19 @@ import type {
   ConversationEventStore,
   PluginRequestAnswer,
 } from "../conversation/types.ts";
+import type { FileReference } from "../files/types.ts";
+import type { UserIdentity } from "../identity/provider.ts";
 import type {
   ConnectorSkillCandidate,
   EventSink,
   ThinkingEffort,
   ToolSchema,
   WrapUpLimit,
-} from "../engine/types.ts";
-import type { FileReference } from "../files/types.ts";
-import type { UserIdentity } from "../identity/provider.ts";
+} from "../run/types.ts";
 import type { SkillMatch } from "../skills/matcher.ts";
 import type { Skill } from "../skills/types.ts";
+import type { RunToolUsage } from "../usage/types.ts";
+import type { RunLabels } from "./labels.ts";
 import type { RequestContext } from "./request-context.ts";
 import type { SpendAccount } from "./spend.ts";
 import type { AppContext, ChatResult, TurnUsage } from "./types.ts";
@@ -202,6 +204,14 @@ export interface RunSpec {
   input: RunInput;
   budget: RunBudget;
   /**
+   * What the run is about, as the source that starts it names it: at most 8
+   * opaque key-value pairs within the bounds in `src/runtime/labels.ts`, which
+   * the door checks before the run starts. The kernel stamps them on every
+   * usage ledger line the run produces and never interprets them. Absent for
+   * a chat.
+   */
+  labels?: RunLabels;
+  /**
    * The run's model, already resolved and qualified. The door resolves it
    * because only the door knows whether a binding outranks the request — a
    * conversation runs on the model it was born with for its whole life.
@@ -295,6 +305,12 @@ export interface RunHandle {
    * non-zero. Their cost is not in `costUsd`, so the cost is incomplete.
    */
   unpricedCalls?: number;
+  /**
+   * What the run's tool calls reported using, one row per (server, meter, unit,
+   * cost currency), present only when a call reported any. Its cost is the
+   * servers', never in `costUsd`.
+   */
+  toolUsage?: RunToolUsage[];
   /** Every skill the run was given, or that missed it, in order. */
   skillsDelivered: SkillDelivery[];
 }

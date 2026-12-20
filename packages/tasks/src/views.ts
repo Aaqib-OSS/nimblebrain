@@ -4,7 +4,7 @@
  * stored field reaches a caller by accident.
  */
 
-import { bucketOf, costOf, countsOf, passRateOf, sharingOf } from "./batches.ts";
+import { bucketOf, costOf, countsOf, passRateOf, sharingOf, toolUsageOf } from "./batches.ts";
 import type { Batch, BatchItem, TaskDef } from "./model.ts";
 import { scheduleHuman, scheduleTypeOf, usageAt, windowEnd } from "./schedule.ts";
 
@@ -42,6 +42,7 @@ export function taskRecord(
       inputSchema: task.inputSchema,
       outputSchema: task.outputSchema,
       deliver: task.deliver,
+      labels: task.labels,
       maxIterations: task.maxIterations,
       maxInputTokens: task.maxInputTokens,
       maxRunDurationMs: task.maxRunDurationMs,
@@ -105,6 +106,7 @@ export function batchView(batch: Batch): Record<string, unknown> {
       sharing: sharingOf(batch),
       budgetUsd: batch.budgetUsd,
       costUsd: costOf(batch),
+      toolUsage: toolUsageOf(batch),
       stopWhen: batch.stopWhen,
       stopRuleDisarmed: batch.stopRuleDisarmed,
       pause: batch.pause,
@@ -219,6 +221,7 @@ function itemRow(item: BatchItem, index: number, input: unknown): Record<string,
       degraded: item.degraded,
       inputSummary: summarize(input),
       costUsd: item.costUsd,
+      toolUsage: item.toolUsage,
       error: item.error,
       errorCode: item.errorCode,
     },

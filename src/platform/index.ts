@@ -1,4 +1,4 @@
-import type { EventSink } from "../engine/types.ts";
+import type { EventSink } from "../run/types.ts";
 import type { Runtime } from "../runtime/runtime.ts";
 import type { ToolSource } from "../tools/types.ts";
 import { createComposeSource } from "./compose/source.ts";
@@ -6,6 +6,7 @@ import { createHooksSource } from "./hooks/source.ts";
 import { createNotificationsSource } from "./notifications/source.ts";
 import { createSkillsSource } from "./skills/source.ts";
 import { createUsageSource } from "./usage/source.ts";
+import { createViewsSource } from "./views/source.ts";
 
 /**
  * Create every platform app source, started and ready to register.
@@ -37,6 +38,7 @@ export async function createPlatformSources(
     createNotificationsSource(runtime, eventSink),
     createSkillsSource(runtime, eventSink, runtime.getFeatures()),
     createComposeSource(runtime, eventSink),
+    createViewsSource(eventSink),
   ];
 
   // start() builds the in-process MCP server + InMemoryTransport pair and

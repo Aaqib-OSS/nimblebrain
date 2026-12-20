@@ -28,7 +28,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are as in RFC 2119.
                          "output": { "$ref": "#/$defs/create_output" } }, "…": {} },
   "errors": { "public": ["…"], "private": ["…"] },
   "$defs": { "create_input": {}, "…": {}, "work_spec": {}, "run_outcome": {},
-             "occurrence": {}, "notice": {} } }
+             "occurrence": {}, "notice": {}, "run_labels": {} } }
 ```
 
 - **`contract`** is the identity: a permanent reverse-DNS name, the name a plugin's
@@ -40,8 +40,10 @@ The key words MUST, MUST NOT, SHOULD and MAY are as in RFC 2119.
   the input and output schema its `$ref` names in `$defs`. It MAY serve more; a client ignores
   what it does not know.
 - **Shared schemas** are `$defs` entries under their own names: `occurrence`, `work_spec`,
-  `run_outcome`, `notice`. Only private tools refer to them, as `#/$defs/<name>`, and a server
-  lists such a schema with the shared `$defs` it names bundled beside it. A public tool's
+  `run_outcome`, `notice`, `run_labels`. Only private tools refer to them, as `#/$defs/<name>`, and a server
+  lists such a schema with the shared `$defs` it names bundled beside it. `run_labels` is
+  referred to by no tool: it states the bounds of a run's labels (§7), which the work spec's
+  `labels` repeats and a definition's `labels` is checked against. A public tool's
   schema is whole, with no `$ref`, so any MCP client reads it.
 - **Each tool is `public` or `private`** (§3), **each public tool `allowed` or `refused`
   unattended** (§10; a private tool carries no `unattended` marking, since no run reaches one), and
@@ -167,6 +169,16 @@ The public tools' behaviour, where a schema cannot state it.
   arguments, at most 16 KiB in serialized size, whose strings may use `{{task}}`, `{{headline}}`,
   `{{output}}` and `{{link}}` and no other `{{name}}`. A save that breaks any of these fails
   `invalid_input`. `update` replaces the list; `null` clears it.
+- **`labels`** maps label keys to the names of top-level `inputSchema` properties
+  (`{"lead": "leadId", "campaign": "campaignId"}`); each run's work spec carries, under each
+  key, the value its input gives that property (§7). A save fails `invalid_input`, writing
+  nothing, when a key breaks the key bounds of `run_labels` or is `task` or `batch` (the
+  implementation sets those itself), when a mapped property is not in `inputSchema.properties`,
+  when its schema is not `{"type": "string"}` with `minLength` at least 1 and `maxLength` at most
+  the value bound of `run_labels`, or when the mapped keys with `task` and `batch` exceed its
+  count. So no input the task's schema accepts produces labels the host refuses. `update`
+  checks the definition as patched (a new `inputSchema` against the saved mapping too), replaces
+  the map, and `null` clears it. A mapped property the input leaves out gives no label.
 - **A token budget** (`tokenBudget`) caps the tokens a task's runs spend per UTC calendar day,
   per UTC calendar month, or in total. The implementation enforces it through the run's spend
   accounts (§7), and disables the task when it is spent.
@@ -207,12 +219,15 @@ The public tools' behaviour, where a schema cannot state it.
 - **A run's result** is its whole deliverable, `structured` (the deliverable parsed against the
   output schema), its activity log (each tool call's name, whether it succeeded, why not, and
   how long it took, in call order; never its input or output), the files it wrote as the host
-  reported them, and usage.
+  reported them, and usage. A run carries `toolUsage` as its outcome reported it (§8),
+  beside its model cost.
 - **A batch** runs one task over many inputs (at most 10,000), at most `concurrency` at once,
   under an optional `budgetUsd` and `stopWhen` rule (which needs an output schema). Validation
   is all or nothing.
   An item settles with `errorCode: "exceeds_share"` when a run of it holding the whole of what
   was left of the batch's budget stopped with `spendStop: "exhausted"`.
+  An item's `toolUsage` sums its runs' (a rerun adds to it), and a batch's sums its items', each
+  per server, meter, unit and currency, exactly, as a run's is (§8).
 - **Limits of the implementation's own** answer `quota_exceeded` and write nothing (§12). An
   implementation MAY cap the batches an owner has open (`running` or `paused`), so a `run_batch`
   past the cap is refused, and the saved tasks an owner keeps, so a `create` past it is refused.
@@ -539,7 +554,11 @@ agent run through the host's door. Every level is closed.
 | `exclusiveKey` | no | At most one run per key in flight in the workspace (§5.5) |
 | `trigger` | no | `scheduled`, `manual` or `event`: telemetry only |
 | `deliver` | no | Up to 5 of `{ tool, input? }`: the definition's targets, `{{task}}` filled in, which the host calls after the run completes (§5.9) |
+| `labels` | no | What the run is about, within the bounds of `run_labels`: `task` (the task's id), `batch` (its batch's id, for a batch's run), and each key the definition maps whose property the run's input gives (§4). Never an input value the definition does not map |
 
+- **Labels are opaque to the host.** It stamps them on every usage record the run writes and
+  never reads a key or a value; its door refuses labels out of the bounds of `run_labels`, and
+  such a run ends `not_started`, `work_invalid`.
 - **Containment and the output-schema instruction are the host's.** The implementation passes
   data and a schema; it never writes prompt text that wraps them.
 - **A host refuses, never ignores, work it does not fully understand**: a `kind` or a field it
@@ -583,6 +602,7 @@ everything else.
 | `filesWritten` | yes | `{ uri, name? }[]`, opaque references the host recorded, at most 100 |
 | `wrapUpLimit` | only with `complete` | `max_iterations` or `max_input_tokens`: the limit the host told the run to finish at |
 | `unpricedCalls` | no | Model calls with no known rates, not in `costUsd` |
+| `toolUsage` | no | What its tool calls reported using: at most 64 rows of `{ server, meter, unit, quantity, cost?, entries, unpricedEntries }` (below) |
 | `spendAccountId` | only with `spend_limit`, or `not_started` with `error.code: "spend_limit"` | The account that stopped it (one the work named, or the host's own) |
 | `spendStop` | as `spendAccountId` | `exhausted` (the balance could not pay) or `reserved` (other runs' reservations held what was left) |
 | `limits` | no | `{ maxIterations?, maxInputTokens?, maxRunDurationMs? }`, the caps it ran under after the host's ceilings |
@@ -611,6 +631,14 @@ when the host knows which one refused it.
   that ran nothing is left out of `toolCalls`.
 - **Tool calls carry no input and no output**, and files are what the host reports, never parsed
   from another server's tool output.
+- **`toolUsage`** is what the servers the run called reported on their results (the usage
+  report, `https://schemas.nimblebrain.ai/usage/v1/usage.schema.json`), summed by the host: one
+  row per server, meter, unit and cost currency (or none). `quantity` and `cost.amount` are
+  non-negative decimal strings, summed exactly; `unit` is one of the usage schema's units and
+  `cost.unit` an ISO 4217 code; `meter` and each bound are the usage schema's. `entries` counts
+  the report entries summed into the row and `unpricedEntries` those with no cost. A row never
+  mixes units or currencies, nothing is converted, and tool cost is never in `costUsd`. Absent
+  when no call reported usage; a host with more rows sends the first 64.
 
 ## 9. Run consent
 
@@ -738,7 +766,8 @@ The document's `errors` is the closed list. A failed call writes nothing.
   and another server's tool output never reach the implementation.
 - **Prompt text the host wraps around data**: containment and the output-schema instruction.
 - **Pricing and usage metering**, which stay the host's; the implementation records the
-  `costUsd` the outcome reports.
+  `costUsd` and `toolUsage` the outcome reports, and only sums `toolUsage` rows that share a
+  server, meter, unit and currency.
 - **Credentials and the carriage of the context**, which the host-context spec owns.
 
 ## 15. Versioning
@@ -789,11 +818,19 @@ the runner checks at least:
 - `runs`: filtered on `execution` and `verdict`, and `invalid_input` for a cursor it did not
   give;
 - `delete`: the task's open runs cancelled, a begun one listed in `due`'s `cancel`;
+- labels: a save refusing a mapping whose key breaks the key rule or is `task` or `batch`, whose
+  property `inputSchema` lacks or does not bound to a short non-empty string, or that leaves no
+  room for `task` and `batch`, and an update that leaves a saved mapping without its property;
+  `begin_run` answering `task` and each mapped property the input gives and no other input
+  value, and `batch` for a batch's run;
 - delivery: a save refusing a target `allowedTools` do not reach, a glob and an unknown
   placeholder; `begin_run` answering `deliver` with `{{task}}` filled in and the host's
   placeholders kept; `record_delivery` refused before `end_run` and for an index the work did
   not deliver, `run_not_found` for an unknown run, first-wins with the same notices on a repeat,
   a notice for a failed target, and the record on `run_result`;
+- tool usage: an outcome's `toolUsage` read back on its run in `run_result` and `runs`, on its
+  batch item and in its batch's sum; an outcome with more than 64 rows, a quantity that is not a
+  decimal string or a unit the usage schema does not list, `invalid_input`;
 - an owner id that is an object key of the language (`__proto__`) walled like any other;
 - cancel: a cancelled run that `begin_run` answered appears in `due`'s `cancel` on every call
   until its `end_run`, and no id outside those runs ever does;

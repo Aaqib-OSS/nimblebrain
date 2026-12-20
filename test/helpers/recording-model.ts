@@ -51,14 +51,15 @@ export function recordingModel(inner: LanguageModelV4): RecordingModel {
 
   const model: LanguageModelV4 = {
     ...inner,
+    // The first turn's title runs beside the turn on the same model, as an
+    // internal run (streamed, or generated whole by a scripted agent); it is
+    // not one of the turn's iterations.
     doGenerate(opts) {
-      // The first turn's title runs beside the turn on the same model; it is
-      // not one of the turn's iterations.
       if (!isTitleCall(opts)) record(opts);
       return inner.doGenerate(opts);
     },
     doStream(opts) {
-      record(opts);
+      if (!isTitleCall(opts)) record(opts);
       return inner.doStream(opts);
     },
   };

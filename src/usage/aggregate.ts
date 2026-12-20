@@ -22,6 +22,10 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  type ConnectorRecordsOwner,
+  connectorSourceOwner,
+} from "../connectors/catalog/connector-identity.ts";
 import { getProviderFromModel } from "../model/catalog.ts";
 import {
   USAGE_GROUP_BYS,
@@ -32,13 +36,14 @@ import {
 } from "../platform/schemas/usage.ts";
 import { costBreakdown } from "./cost.ts";
 import { isBackfillShard, usageMonthDir, usageMonthsInRange } from "./paths.ts";
-import { addDecimal } from "./tool-report.ts";
+import { addDecimal, createToolUsageTally, type ToolUsageTally } from "./tool-report.ts";
 import {
   type CallLedgerEntry,
   isCallLedgerLine,
   isModelLedgerLine,
   isToolLedgerLine,
   type ModelUsageLedgerEntry,
+  type RunToolUsage,
   type ToolUsageLedgerEntry,
   type UsageLedgerEntry,
 } from "./types.ts";
@@ -156,8 +161,7 @@ export interface BreakdownEntry {
  * `cacheRead / (input + cacheRead + cacheWrite)`, 0 when there were no input
  * tokens. A healthy long conversation trends high (the growing prefix is read
  * back each turn); a thrashing one trends low (the prefix is re-written every
- * turn). This is the standing signal the prompt-cache work keeps high — see
- * `model/cache-policy.ts`. `input` here is the NON-cached portion (the
+ * turn). This is the standing signal the prompt-cache work keeps high. `input` here is the NON-cached portion (the
  * aggregator's `tokens.input`), so the three terms sum to the input-side total.
  */
 export function computeCacheHitRate(t: {
@@ -184,7 +188,12 @@ export interface ToolUsageTotal {
    * `client` row of calls that named no client. Absent without `toolGroupBy`.
    */
   key?: string | null;
+  /** See {@link ToolCallTotal.server}. */
   server: string;
+  /** See {@link ToolCallTotal.connector}. */
+  connector?: string;
+  /** See {@link ToolCallTotal.title}. */
+  title: string;
   meter: string;
   unit: string;
   quantity: string;
@@ -201,7 +210,12 @@ export interface ToolUsageTotal {
  * server absent here reported nothing, which is unknown rather than free.
  */
 export interface ToolServerSummary {
+  /** See {@link ToolCallTotal.server}. */
   server: string;
+  /** See {@link ToolCallTotal.connector}. */
+  connector?: string;
+  /** See {@link ToolCallTotal.title}. */
+  title: string;
   entries: number;
 }
 
@@ -216,7 +230,22 @@ export interface ToolCallTotal {
    * no meter). Absent without `toolGroupBy`.
    */
   key?: string | null;
+  /**
+   * The source name the calls went to. A row of a catalog connector merges its
+   * installs, and names the first of their source names in sort order.
+   */
   server: string;
+  /**
+   * The connector's catalog id, which the row is grouped by. Absent for a
+   * custom connector, and for lines written before lines carried it, which
+   * group by `server`.
+   */
+  connector?: string;
+  /**
+   * What to call the connector: its catalog entry's title, or `server` when it
+   * is custom or its catalog entry is no longer offered.
+   */
+  title: string;
   /** Completed calls. */
   calls: number;
   /** Of `calls`, those that failed. */
@@ -241,6 +270,11 @@ export interface UsageReport {
    */
   calls: ToolCallTotal[];
   models: ModelUsage[];
+  /**
+   * The distinct run label keys on the lines read, after every filter, sorted:
+   * the keys a `label` dimension can group by in this period.
+   */
+  labelKeys: string[];
   breakdown: BreakdownEntry[];
   breakdowns: Partial<Record<UsageGroupBy, BreakdownEntry[]>>;
   /**
@@ -359,13 +393,22 @@ function normalizeGroupBys(groupBy: string | string[]): UsageGroupBy[] {
   return [...new Set(valid.length > 0 ? valid : fallback)];
 }
 
+/**
+ * The row of a record without the grouped label: `""`, which no label value
+ * can be (a value is 1 to 256 characters), so it never merges with a real one.
+ */
+export const UNLABELLED_KEY = "";
+
 /** The row a record belongs to in a dimension that describes every record. */
 function keyFor(
   record: LlmCallRecord,
   dimension: Exclude<UsageGroupBy, "conversation">,
   modelKey: string,
+  labelKey: string | undefined,
 ): string {
   switch (dimension) {
+    case "label":
+      return labelValue(record, labelKey) ?? UNLABELLED_KEY;
     case "model":
       return modelKey;
     case "user":
@@ -391,8 +434,11 @@ function groupKeyFor(
   record: LlmCallRecord,
   groupBy: UsageGroupBy,
   modelKey: string,
+  labelKey: string | undefined,
 ): string | undefined {
-  return groupBy === "conversation" ? record.conversationId : keyFor(record, groupBy, modelKey);
+  return groupBy === "conversation"
+    ? record.conversationId
+    : keyFor(record, groupBy, modelKey, labelKey);
 }
 
 function getBreakdownAccumulator(
@@ -601,7 +647,25 @@ export interface AggregateUsageOptions {
   stackBy?: UsageStackBy;
   /** Split the `tools` rows by this dimension. See `ToolUsageTotal.key`. */
   toolGroupBy?: UsageToolGroupBy;
+  /** The label key a `label` dimension in `groupBy` or `stackBy` groups by. */
+  labelKey?: string;
+  /** The label key `toolGroupBy: "label"` groups by. */
+  toolLabelKey?: string;
+  /**
+   * The display titles of catalog connectors. Without it every row is titled
+   * by its `server`.
+   */
+  connectorTitles?: ConnectorTitles;
 }
+
+/**
+ * The catalog titles of `wanted`'s connectors, by catalog id: each id with the
+ * owners whose lines named it, whose catalogs may hold an entry no listing
+ * does. An id left out is titled by its row's source name.
+ */
+export type ConnectorTitles = (
+  wanted: ReadonlyMap<string, readonly ConnectorRecordsOwner[]>,
+) => Promise<ReadonlyMap<string, string>>;
 
 export interface UsageFilters {
   /** Only calls bound to this workspace. */
@@ -611,6 +675,8 @@ export interface UsageFilters {
   /** Only calls to this model, matched as the qualified string or its short name. */
   model?: string;
   origin?: UsageOrigin;
+  /** Only lines carrying every one of these labels with exactly this value. */
+  labels?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -633,7 +699,41 @@ function matchesFilters(record: UsageLedgerEntry, filters: UsageFilters): boolea
     }
   }
   if (filters.origin !== undefined && record.origin !== filters.origin) return false;
+  if (filters.labels !== undefined && !carriesLabels(record, filters.labels)) return false;
   return true;
+}
+
+/** Whether a line carries every label in `wanted` with exactly its value. */
+function carriesLabels(
+  record: UsageLedgerEntry,
+  wanted: Readonly<Record<string, string>>,
+): boolean {
+  for (const [key, value] of Object.entries(wanted)) {
+    if (labelValue(record, key) !== value) return false;
+  }
+  return true;
+}
+
+/**
+ * Why a `label` dimension cannot be read without its key, or null when every
+ * `label` dimension asked for names one. The report's caller refuses such a
+ * request before reading anything.
+ */
+export function labelDimensionRefusal(request: {
+  groupBy?: string | string[];
+  stackBy?: string;
+  labelKey?: string;
+  toolGroupBy?: string;
+  toolLabelKey?: string;
+}): string | null {
+  const groupBys = request.groupBy === undefined ? [] : [request.groupBy].flat();
+  if ((groupBys.includes("label") || request.stackBy === "label") && !request.labelKey) {
+    return 'Grouping by "label" needs `labelKey`: the label key to group by.';
+  }
+  if (request.toolGroupBy === "label" && !request.toolLabelKey) {
+    return '`toolGroupBy: "label"` needs `toolLabelKey`: the label key to group by.';
+  }
+  return null;
 }
 
 /** Parse one shard's lines into the records in range the caller may see. */
@@ -714,6 +814,7 @@ interface AggregationSink {
   breakdownMaps: Map<UsageGroupBy, Map<string, BreakdownAccumulator>>;
   groupBys: UsageGroupBy[];
   stackBy?: UsageStackBy;
+  labelKey?: string;
 }
 
 /** Get or create the per-model accumulator for `modelKey`. */
@@ -732,7 +833,9 @@ function getModelUsage(map: Map<string, ModelUsage>, modelKey: string): ModelUsa
 }
 
 /** The unattended run a line belongs to: its run, when it has no conversation. */
-function unattendedRunId(record: LlmCallRecord): string | undefined {
+function unattendedRunId(
+  record: Pick<LlmCallRecord, "conversationId" | "runId">,
+): string | undefined {
   return record.conversationId ? undefined : record.runId;
 }
 
@@ -762,7 +865,7 @@ function accumulateRecord(record: LlmCallRecord, sink: AggregationSink): void {
 
   for (const dimension of sink.groupBys) {
     const map = sink.breakdownMaps.get(dimension)!;
-    const key = groupKeyFor(record, dimension, modelKey);
+    const key = groupKeyFor(record, dimension, modelKey, sink.labelKey);
     if (key === undefined) continue;
     const bucket = getBreakdownAccumulator(map, key);
     addTokens(bucket.tokens, tokens);
@@ -774,7 +877,7 @@ function accumulateRecord(record: LlmCallRecord, sink: AggregationSink): void {
     if (runId) bucket.runIds.add(runId);
     if (!priced) bucket.unpricedCalls++;
     if (dimension === "day" && sink.stackBy) {
-      addToStack(bucket, keyFor(record, sink.stackBy, modelKey), cost.total);
+      addToStack(bucket, keyFor(record, sink.stackBy, modelKey, sink.labelKey), cost.total);
     }
   }
 }
@@ -822,12 +925,16 @@ export async function aggregateUsage(
   groupBy: string | string[],
   options: AggregateUsageOptions = {},
 ): Promise<UsageReport> {
-  const { from, to, ownerFilter, filters, stackBy, toolGroupBy } = options;
+  const { from, to, ownerFilter, filters, stackBy, toolGroupBy, labelKey, toolLabelKey } = options;
+  const { connectorTitles } = options;
+  const refused = labelDimensionRefusal({ groupBy, stackBy, labelKey, toolGroupBy, toolLabelKey });
+  if (refused) throw new Error(refused);
   const range = resolveDateRange(period, from, to);
   const groupBys = normalizeGroupBys(groupBy);
 
   const lines = await readLedger(workDir, range, ownerFilter, filters);
   const { records, toolLines, callLines } = splitByKind(lines);
+  const titleOf = await connectorTitler([...toolLines, ...callLines], connectorTitles);
   // Derive totals
   const totals: UsageTotals = {
     tokens: createTokenBreakdown(),
@@ -845,6 +952,7 @@ export async function aggregateUsage(
     breakdownMaps: new Map<UsageGroupBy, Map<string, BreakdownAccumulator>>(),
     groupBys,
     stackBy,
+    ...(labelKey !== undefined ? { labelKey } : {}),
   };
   for (const dimension of groupBys) sink.breakdownMaps.set(dimension, new Map());
 
@@ -885,10 +993,11 @@ export async function aggregateUsage(
     // characters past the cut, so the one consumer that needs to know the rows
     // are partial is the one consumer that would never see it.
     ...(Object.keys(truncatedBreakdowns).length > 0 ? { truncatedBreakdowns } : {}),
-    tools: aggregateToolUsage(toolLines, toolGroupBy),
-    servers: reportingServers(toolLines),
-    calls: aggregateToolCalls(callLines, toolGroupBy),
+    tools: aggregateToolUsage(toolLines, toolGroupBy, toolLabelKey, titleOf),
+    servers: reportingServers(toolLines, titleOf),
+    calls: aggregateToolCalls(callLines, toolGroupBy, toolLabelKey, titleOf),
     models,
+    labelKeys: labelKeysOf(lines),
     breakdown,
     breakdowns,
   };
@@ -897,6 +1006,54 @@ export async function aggregateUsage(
 // ---------------------------------------------------------------------------
 // Tool usage
 // ---------------------------------------------------------------------------
+
+/** A tool or call line: the connector lines rows are grouped from. */
+type ConnectorLine = ToolUsageLedgerEntry | CallLedgerEntry;
+
+/**
+ * Which connector a line's call went to: its catalog id, the same across every
+ * workspace's and person's install, or its source name for a custom connector
+ * and a line written before lines carried the id.
+ */
+function connectorOf(line: ConnectorLine): string {
+  return line.connector ?? line.server;
+}
+
+/** A row's title from its catalog id and (representative) source name. */
+type TitleOf = (row: { connector?: string; server: string }) => string;
+
+/**
+ * The titler for `lines`' rows: each catalog connector's title, read once for
+ * the report, or the row's source name when there is none.
+ */
+async function connectorTitler(
+  lines: readonly ConnectorLine[],
+  connectorTitles: ConnectorTitles | undefined,
+): Promise<TitleOf> {
+  const wanted = new Map<string, Map<string, ConnectorRecordsOwner>>();
+  for (const line of lines) {
+    if (!line.connector) continue;
+    const owners = wanted.get(line.connector) ?? new Map<string, ConnectorRecordsOwner>();
+    const { owner } = connectorSourceOwner(line.server, line);
+    if (owner) owners.set(JSON.stringify(owner), owner);
+    wanted.set(line.connector, owners);
+  }
+  const titles =
+    connectorTitles && wanted.size > 0
+      ? await connectorTitles(
+          new Map([...wanted].map(([id, owners]) => [id, [...owners.values()]] as const)),
+        )
+      : new Map<string, string>();
+  return (row) => (row.connector ? titles.get(row.connector) : undefined) ?? row.server;
+}
+
+/**
+ * The source name a merged row names: the first in sort order, so a report
+ * reads the same whichever install's line came first.
+ */
+function representative(current: string, next: string): string {
+  return next.localeCompare(current) < 0 ? next : current;
+}
 
 /**
  * Sum tool lines by (server, meter, unit) and by the currency of their reported
@@ -907,22 +1064,36 @@ export async function aggregateUsage(
 function aggregateToolUsage(
   lines: readonly ToolUsageLedgerEntry[],
   groupBy: UsageToolGroupBy | undefined,
+  labelKey: string | undefined,
+  titleOf: TitleOf,
 ): ToolUsageTotal[] {
   const groups = new Map<string, ToolUsageTotal[]>();
-  for (const row of sumToolLines(lines, groupBy)) {
-    const key = JSON.stringify([row.key ?? null, row.server, row.meter, row.unit]);
+  for (const row of sumToolLines(lines, groupBy, labelKey)) {
+    const key = JSON.stringify([row.key ?? null, row.connector ?? row.server, row.meter, row.unit]);
     const group = groups.get(key);
     if (group) group.push(row);
     else groups.set(key, [row]);
   }
-  return [...groups.values()].flatMap(mergeUnpriced).sort(byToolRow);
+  return [...groups.values()]
+    .flatMap(mergeUnpriced)
+    .map((row) => ({ ...row, title: titleOf(row) }))
+    .sort(byToolRow);
 }
 
-/** A tool line's value of a `toolGroupBy` dimension; null for a line with no client. */
-function toolKeyFor(line: ToolUsageLedgerEntry, groupBy: UsageToolGroupBy): string | null {
+/**
+ * A tool line's value of a `toolGroupBy` dimension; null for a line with no
+ * client, or without the grouped label.
+ */
+function toolKeyFor(
+  line: ToolUsageLedgerEntry,
+  groupBy: UsageToolGroupBy,
+  labelKey: string | undefined,
+): string | null {
   switch (groupBy) {
+    case "label":
+      return labelOf(line, labelKey);
     case "server":
-      return line.server;
+      return connectorOf(line);
     case "meter":
       return line.meter;
     case "workspace":
@@ -940,13 +1111,14 @@ function toolKeyFor(line: ToolUsageLedgerEntry, groupBy: UsageToolGroupBy): stri
 function sumToolLines(
   lines: readonly ToolUsageLedgerEntry[],
   groupBy: UsageToolGroupBy | undefined,
+  labelKey: string | undefined,
 ): ToolUsageTotal[] {
   const rows = new Map<string, ToolUsageTotal>();
   for (const line of lines) {
-    const key = groupBy ? toolKeyFor(line, groupBy) : undefined;
+    const key = groupBy ? toolKeyFor(line, groupBy, labelKey) : undefined;
     const rowKey = JSON.stringify([
       key ?? null,
-      line.server,
+      connectorOf(line),
       line.meter,
       line.unit,
       line.cost?.unit ?? null,
@@ -956,6 +1128,7 @@ function sumToolLines(
       row = emptyToolRow(line, groupBy ? { key: key ?? null } : {});
       rows.set(rowKey, row);
     }
+    row.server = representative(row.server, line.server);
     row.quantity = addDecimal(row.quantity, line.quantity);
     row.entries++;
     if (line.cost && row.cost) row.cost.amount = addDecimal(row.cost.amount, line.cost.amount);
@@ -970,6 +1143,8 @@ function emptyToolRow(line: ToolUsageLedgerEntry, keyed: { key?: string | null }
   return {
     ...keyed,
     server: line.server,
+    ...(line.connector ? { connector: line.connector } : {}),
+    title: line.server,
     meter: line.meter,
     unit: line.unit,
     quantity: "0",
@@ -992,6 +1167,7 @@ function mergeUnpriced(group: ToolUsageTotal[]): ToolUsageTotal[] {
   return [
     {
       ...only,
+      server: representative(only.server, unpriced.server),
       quantity: addDecimal(only.quantity, unpriced.quantity),
       entries: only.entries + unpriced.entries,
       unpricedEntries: only.unpricedEntries + unpriced.unpricedEntries,
@@ -999,20 +1175,43 @@ function mergeUnpriced(group: ToolUsageTotal[]): ToolUsageTotal[] {
   ];
 }
 
-/** Each server that reported, with its entry count, by name. */
-function reportingServers(lines: readonly ToolUsageLedgerEntry[]): ToolServerSummary[] {
-  const counts = new Map<string, number>();
-  for (const line of lines) counts.set(line.server, (counts.get(line.server) ?? 0) + 1);
-  return [...counts]
-    .map(([server, entries]) => ({ server, entries }))
-    .sort((a, b) => a.server.localeCompare(b.server));
+/** Each connector that reported, with its entry count, by title. */
+function reportingServers(
+  lines: readonly ToolUsageLedgerEntry[],
+  titleOf: TitleOf,
+): ToolServerSummary[] {
+  const rows = new Map<string, ToolServerSummary>();
+  for (const line of lines) {
+    const id = connectorOf(line);
+    const row = rows.get(id);
+    if (row) {
+      row.server = representative(row.server, line.server);
+      row.entries++;
+    } else {
+      rows.set(id, {
+        server: line.server,
+        ...(line.connector ? { connector: line.connector } : {}),
+        title: line.server,
+        entries: 1,
+      });
+    }
+  }
+  return [...rows.values()]
+    .map((row) => ({ ...row, title: titleOf(row) }))
+    .sort((a, b) => byConnector(a, b));
 }
 
 /** A call line's value of a `toolGroupBy` dimension; null where the dimension does not describe a call. */
-function callKeyFor(line: CallLedgerEntry, groupBy: UsageToolGroupBy): string | null {
+function callKeyFor(
+  line: CallLedgerEntry,
+  groupBy: UsageToolGroupBy,
+  labelKey: string | undefined,
+): string | null {
   switch (groupBy) {
+    case "label":
+      return labelOf(line, labelKey);
     case "server":
-      return line.server;
+      return connectorOf(line);
     case "meter":
       return null;
     case "workspace":
@@ -1030,40 +1229,89 @@ function callKeyFor(line: CallLedgerEntry, groupBy: UsageToolGroupBy): string | 
 function aggregateToolCalls(
   lines: readonly CallLedgerEntry[],
   groupBy: UsageToolGroupBy | undefined,
+  labelKey: string | undefined,
+  titleOf: TitleOf,
 ): ToolCallTotal[] {
   const rows = new Map<string, ToolCallTotal>();
   for (const line of lines) {
-    const key = groupBy ? callKeyFor(line, groupBy) : undefined;
-    const rowKey = JSON.stringify([key ?? null, line.server]);
+    const key = groupBy ? callKeyFor(line, groupBy, labelKey) : undefined;
+    const rowKey = JSON.stringify([key ?? null, connectorOf(line)]);
     let row = rows.get(rowKey);
     if (!row) {
-      row = {
-        ...(groupBy ? { key: key ?? null } : {}),
-        server: line.server,
-        calls: 0,
-        failed: 0,
-        reported: 0,
-      };
+      row = emptyCallRow(line, groupBy ? { key: key ?? null } : {});
       rows.set(rowKey, row);
     }
+    row.server = representative(row.server, line.server);
     row.calls++;
     if (!line.ok) row.failed++;
     if (line.reported) row.reported++;
   }
-  return [...rows.values()].sort(
-    (a, b) => compareKeys(a.key, b.key) || a.server.localeCompare(b.server),
+  return [...rows.values()]
+    .map((row) => ({ ...row, title: titleOf(row) }))
+    .sort((a, b) => compareKeys(a.key, b.key) || byConnector(a, b));
+}
+
+/** A zero calls row for `line`'s connector, with its key when grouped. */
+function emptyCallRow(line: CallLedgerEntry, keyed: { key?: string | null }): ToolCallTotal {
+  return {
+    ...keyed,
+    server: line.server,
+    ...(line.connector ? { connector: line.connector } : {}),
+    title: line.server,
+    calls: 0,
+    failed: 0,
+    reported: 0,
+  };
+}
+
+/** By title, then source name, then catalog id (a custom connector first). */
+function byConnector(
+  a: { title: string; server: string; connector?: string },
+  b: { title: string; server: string; connector?: string },
+): number {
+  return (
+    a.title.localeCompare(b.title) ||
+    a.server.localeCompare(b.server) ||
+    (a.connector ?? "").localeCompare(b.connector ?? "")
   );
 }
 
-/** By key (a null key last), then server, meter, unit and currency. */
+/** By key (a null key last), then connector, meter, unit and currency. */
 function byToolRow(a: ToolUsageTotal, b: ToolUsageTotal): number {
   return (
     compareKeys(a.key, b.key) ||
-    a.server.localeCompare(b.server) ||
+    byConnector(a, b) ||
     a.meter.localeCompare(b.meter) ||
     a.unit.localeCompare(b.unit) ||
     (a.cost?.unit ?? "").localeCompare(b.cost?.unit ?? "")
   );
+}
+
+/** A line's value of the label `labelKey`, or null when it carries none. */
+function labelOf(line: UsageLedgerEntry, labelKey: string | undefined): string | null {
+  return labelValue(line, labelKey) ?? null;
+}
+
+/**
+ * A line's value of the label `key`, read as an own property only. A valid key
+ * can name an `Object.prototype` member (`constructor`), and a plain lookup on
+ * a line without that label would return the inherited member instead of
+ * nothing. Every read of a label by key goes through here.
+ */
+function labelValue(line: UsageLedgerEntry, key: string | undefined): string | undefined {
+  const labels = line.labels;
+  return key !== undefined && labels !== undefined && Object.hasOwn(labels, key)
+    ? labels[key]
+    : undefined;
+}
+
+/** The distinct label keys across `lines`, sorted. */
+function labelKeysOf(lines: readonly UsageLedgerEntry[]): string[] {
+  const keys = new Set<string>();
+  for (const line of lines) {
+    if (line.labels) for (const key of Object.keys(line.labels)) keys.add(key);
+  }
+  return [...keys].sort();
 }
 
 function compareKeys(a: string | null | undefined, b: string | null | undefined): number {
@@ -1081,16 +1329,20 @@ export interface MeteredRun {
   outputTokens: number;
   /** Priced as the report prices it; an unpriced line adds nothing. */
   costUsd: number;
-  /** The earliest line's time. */
+  /** The earliest model line's time, or the earliest tool line's when it has none. */
   firstAt: string;
+  /** What its tool calls reported using, from its tool lines; empty when none. */
+  toolUsage: RunToolUsage[];
 }
 
 /**
  * What the ledger says each of a set of unattended runs used, by run id: every
  * line from `range.from` onward with no conversation whose `runId` is one of
- * `runIds` (and, when given, bound to `workspaceId`). A line is written as each
- * model call completes, so a run that never reported its end (lost in a crash)
- * is counted too. Synchronous, and reads only the month shards the range spans.
+ * `runIds` (and, when given, bound to `workspaceId`). Its tokens and cost come
+ * from model lines only; its tool usage from its tool lines, summed per server,
+ * meter, unit and currency. A line is written as each model or tool call
+ * completes, so a run that never reported its end (lost in a crash) is counted
+ * too. Synchronous, and reads only the month shards the range spans.
  */
 export function ledgerUsageByRun(
   workDir: string,
@@ -1101,6 +1353,8 @@ export function ledgerUsageByRun(
   const out = new Map<string, MeteredRun>();
   if (runIds.size === 0) return out;
   const filters = workspaceId !== undefined ? { workspaceId } : {};
+  // A run's tool lines, kept apart so its model figures are exactly the model lines'.
+  const tools = new Map<string, RunToolLines>();
   for (const month of usageMonthsInRange(range.from, range.to)) {
     const dir = usageMonthDir(workDir, month);
     for (const shard of shardsForMonth(dir)) {
@@ -1109,9 +1363,37 @@ export function ledgerUsageByRun(
         const runId = unattendedRunId(record);
         if (runId && runIds.has(runId)) out.set(runId, meteredWith(out.get(runId), record));
       }
+      tallyRunToolLines(lines, runIds, tools);
     }
   }
+  for (const [runId, { tally, firstAt }] of tools) {
+    const metered = out.get(runId) ?? { inputTokens: 0, outputTokens: 0, costUsd: 0, firstAt };
+    out.set(runId, { ...metered, toolUsage: tally.list() });
+  }
   return out;
+}
+
+/** One run's tool lines so far: their tally, and the earliest line's time. */
+interface RunToolLines {
+  tally: ToolUsageTally;
+  firstAt: string;
+}
+
+/** Add each tool line of one of `runIds` to its run's tally in `tools`. */
+function tallyRunToolLines(
+  lines: readonly UsageLedgerEntry[],
+  runIds: ReadonlySet<string>,
+  tools: Map<string, RunToolLines>,
+): void {
+  for (const line of lines) {
+    if (!isToolLedgerLine(line)) continue;
+    const runId = unattendedRunId(line);
+    if (!runId || !runIds.has(runId)) continue;
+    const seen = tools.get(runId) ?? { tally: createToolUsageTally(), firstAt: line.ts };
+    seen.tally.add(line.server, line);
+    if (line.ts < seen.firstAt) seen.firstAt = line.ts;
+    tools.set(runId, seen);
+  }
 }
 
 /** The model-call lines of `lines`: a run's metering counts model spend only. */
@@ -1128,6 +1410,7 @@ function meteredWith(seen: MeteredRun | undefined, record: LlmCallRecord): Meter
       outputTokens: record.usage.outputTokens,
       costUsd: cost,
       firstAt: record.ts,
+      toolUsage: [],
     };
   }
   return {
@@ -1135,6 +1418,7 @@ function meteredWith(seen: MeteredRun | undefined, record: LlmCallRecord): Meter
     outputTokens: seen.outputTokens + record.usage.outputTokens,
     costUsd: seen.costUsd + cost,
     firstAt: seen.firstAt < record.ts ? seen.firstAt : record.ts,
+    toolUsage: [],
   };
 }
 

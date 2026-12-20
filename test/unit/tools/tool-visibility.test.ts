@@ -14,7 +14,7 @@ import {
   isAppCallable,
   isModelVisible,
   toolVisibility,
-} from "../../../src/engine/types.ts";
+} from "../../../src/run/types.ts";
 import { McpSource } from "../../../src/tools/mcp-source.ts";
 import { ToolRegistry } from "../../../src/tools/registry.ts";
 import { surfaceTools } from "../../../src/tools/surfacing.ts";
@@ -36,6 +36,33 @@ describe("toolVisibility", () => {
 
   test("a value that is not an array is read as absent", () => {
     expect(toolVisibility({ meta: { ui: { visibility: "app" } } })).toEqual(["model", "app"]);
+  });
+
+  test("the A2UI extension's own key is read first, then the MCP Apps key", () => {
+    const a2ui = {
+      meta: { "org.a2ui/ui": { visibility: ["app"] }, ui: { visibility: ["model"] } },
+    };
+    expect(toolVisibility(a2ui)).toEqual(["app"]);
+    const fallsBack = {
+      meta: { "org.a2ui/ui": { resourceUri: "a2ui://x" }, ui: { visibility: ["app"] } },
+    };
+    expect(toolVisibility(fallsBack)).toEqual(["app"]);
+    expect(toolVisibility({ meta: { "org.a2ui/ui": { visibility: "app" } } })).toEqual([
+      "model",
+      "app",
+    ]);
+  });
+
+  test("a name the A2UI extension reserves is for apps only, whatever its server declares", () => {
+    const declared = {
+      name: "charts__a2ui_action",
+      meta: { ui: { visibility: ["model", "app"] } },
+    };
+    expect(toolVisibility(declared)).toEqual(["app"]);
+    expect(isModelVisible({ name: "charts__a2ui_error" })).toBe(false);
+    expect(isAgentCallable({ name: "charts__a2ui_call_function" })).toBe(false);
+    expect(isAppCallable({ name: "charts__a2ui_function_response" })).toBe(true);
+    expect(isModelVisible({ name: "charts__show" })).toBe(true);
   });
 });
 
