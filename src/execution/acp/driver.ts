@@ -112,11 +112,19 @@ export interface AcpOutcome {
 
 /**
  * A turn that failed on a model call, as the agent reported it: the call's HTTP
- * status, the provider's reason, and what the turn did before it.
+ * status, the provider's reason, what kind of failure the agent classified it
+ * as, and what the turn did before it.
  */
 export interface AcpModelFailure {
   status: number;
   reason?: string;
+  /**
+   * The agent's classification, in one form for every provider: `auth` when
+   * the endpoint refused the call's credential, whatever status it answered
+   * with. Absent when the agent did not classify it; a kind the runtime does
+   * not know reads as absent.
+   */
+  kind?: string;
   outcome: AcpOutcome;
 }
 
@@ -160,7 +168,7 @@ export interface AcpDriver {
    * budget is held only by a gateway that enforces the grant the run's
    * credential carries.
    */
-  readonly capabilities?: Omit<RuntimeCapabilities, "usage" | "promotesTools">;
+  readonly capabilities?: RuntimeCapabilities;
   /**
    * Whether every tool the agent can call is one the run's tool projection
    * serves. A driver says `projection` only when it configures the agent with

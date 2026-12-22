@@ -102,7 +102,7 @@ export interface CreateConversationOptions {
   model: string;
   /** Create with a specific id instead of a generated one. Used by the
    *  detached-turn path so the conversation id is known to the caller before
-   *  the engine run starts. */
+   *  the run starts. */
   id?: string;
 }
 
@@ -150,7 +150,7 @@ export interface ConversationEventStore extends EventSink {
   delete(id: string): Promise<boolean>;
   /** Update a conversation's metadata; null when it is not there. */
   update(id: string, patch: ConversationPatch): Promise<Conversation | null>;
-  /** Aim the engine events this sink receives at one conversation. */
+  /** Aim the run events this sink receives at one conversation. */
   setActiveConversation(id: string): void;
   /** Append one event to a conversation. A write the caller does not wait for. */
   appendEvent(id: string, event: ConversationEvent): void;
@@ -613,7 +613,7 @@ export interface ConnectorSkillInjectedEvent {
   scope: string;
   /**
    * The call held until this body arrived. Absent on a body delivered after a
-   * call that ran, or on a promotion. Replay reads it for the block's
+   * call that ran. Replay reads it for the block's
    * provenance line, and the load ledger for `before_call`.
    */
   heldToolCallId?: string;

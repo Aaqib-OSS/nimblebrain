@@ -10,7 +10,7 @@ import { estimateToolDescriptionTokens } from "../../../src/history/token-estima
 import { log } from "../../../src/observability/log.ts";
 import {
   type ConnectorSkillCandidate,
-  type EngineEvent,
+  type RunEvent,
   SKILL_ACTIVATED_META_KEY,
   TOOL_CALL_ID_META_KEY,
   type ToolCall,
@@ -38,17 +38,12 @@ const router = new StaticToolRouter(
       inputSchema: { type: "object", properties: {} },
       meta: { ui: { visibility: ["app"] } },
     },
-    {
-      name: "nb__manage_tools",
-      description: "Promote",
-      inputSchema: { type: "object", properties: {} },
-    },
   ],
   () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
 );
 
 describe("tool projection", () => {
-  test("lists only what the agent may call: model-visible, and no engine-state tools", async () => {
+  test("lists only what the agent may call: model-visible tools", async () => {
     const projection = await openProjection({ runId: "r", router, events: { emit() {} } });
     const client = await connectMcpToolRouter([
       channelMcpServer("nimblebrain", projection.channel()),
@@ -113,7 +108,7 @@ describe("tool projection", () => {
     }
   });
 
-  test("an external agent can ask for a plugin: it is served nb__request_plugin, not nb__manage_tools", async () => {
+  test("an external agent can ask for a plugin: it is served nb__request_plugin", async () => {
     // The kernel's own `nb` source, as the run's router holds it.
     const registry = new ToolRegistry();
     registry.addSource(await createSystemTools(() => registry, { runtime: stub<Runtime>({}) }));
@@ -128,7 +123,6 @@ describe("tool projection", () => {
     try {
       const names = (await client.availableTools()).map((t) => t.name);
       expect(names).toContain("nb__request_plugin");
-      expect(names).not.toContain("nb__manage_tools");
       // It reaches the request's own handler, which refuses a call with no
       // conversation to ask in.
       const result = await client.execute({
@@ -161,7 +155,7 @@ describe("tool projection", () => {
         },
       }),
     );
-    const events: EngineEvent[] = [];
+    const events: RunEvent[] = [];
     const projection = await openProjection({
       runId: "r",
       router: skillRouter,
@@ -381,7 +375,7 @@ describe("tool projection", () => {
 
 describe("a call the host refuses before dispatch", () => {
   test("is marked refused on tool.done; a call the router answered is not", async () => {
-    const events: EngineEvent[] = [];
+    const events: RunEvent[] = [];
     const sendRouter = new StaticToolRouter(
       [
         {
@@ -430,7 +424,7 @@ describe("the id a call is recorded under", () => {
   /** A projection over one tool, and an agent that sends each call's `_meta` as given. */
   async function offering(historyCallIds: string[] = []) {
     const ran: ToolCall[] = [];
-    const events: EngineEvent[] = [];
+    const events: RunEvent[] = [];
     const observed: ToolCall[] = [];
     const projection = await openProjection({
       runId: "run_ids",
@@ -604,7 +598,7 @@ describe("a call's view", () => {
   );
 
   test("a layout is named when the call is done, with its result; a reserved tool is not served", async () => {
-    const events: EngineEvent[] = [];
+    const events: RunEvent[] = [];
     const projection = await openProjection({
       runId: "r",
       router: viewRouter,

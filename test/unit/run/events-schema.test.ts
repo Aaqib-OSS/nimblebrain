@@ -1,6 +1,6 @@
 /**
  * Tests for `src/run/events.ts` — the payload schemas of the
- * engine event catalog. The compiler holds every emit site to its payload's
+ * run event catalog. The compiler holds every emit site to its payload's
  * static type; these runtime checks hold the JSON Schemas themselves.
  *
  * The tests below exercise representative payloads so future drift in
@@ -16,7 +16,6 @@ import {
   SkillDeletedPayload,
   SkillsLoadedPayload,
   SkillUpdatedPayload,
-  ToolPromotionChangedPayload,
   UnattendedDispatchPayload,
 } from "../../../src/run/events.ts";
 import { buildContextAssembledPayload } from "../../../src/runtime/runtime.ts";
@@ -84,12 +83,6 @@ describe("event schemas — accept representative payloads", () => {
         name: "foo",
         scope: "user",
       }),
-    ).toBe(true);
-  });
-
-  test("tool.promoted / tool.released — basic shape", () => {
-    expect(
-      Value.Check(ToolPromotionChangedPayload, { runId: "run-abc", toolName: "app__tool" }),
     ).toBe(true);
   });
 

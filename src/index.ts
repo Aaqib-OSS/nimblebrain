@@ -5,11 +5,10 @@ export {
   DEFAULT_MAX_ITERATIONS,
   DEFAULT_MAX_OUTPUT_TOKENS,
   MAX_ITERATIONS,
-  MAX_PROMOTED_TOOLS,
   MAX_TOOL_RESULT_CHARS,
 } from "./limits.ts";
 
-// Engine
+// Run
 
 export { ConsoleEventSink } from "./adapters/console-events.ts";
 export { NoopEventSink } from "./adapters/noop-events.ts";
@@ -52,12 +51,12 @@ export type { ProvidersConfig } from "./model/registry.ts";
 // Prompt
 export { composeSystemPrompt } from "./prompt/index.ts";
 export type {
-  EngineConfig,
-  EngineEvent,
-  EngineEventType,
-  EngineHooks,
-  EngineResult,
   EventSink,
+  RunConfig,
+  RunEvent,
+  RunEventType,
+  RunHooks,
+  RunResult,
   ToolCall,
   ToolCallRecord,
   ToolResult,
@@ -74,6 +73,6 @@ export type { InProcessTool, Tool, ToolSource } from "./tools/index.ts";
 // Tools
 export { defineInProcessApp, McpSource, ToolRegistry } from "./tools/index.ts";
 // Tool surfacing (lives in tools/ layer; consumed by runtime composition root)
-export { filterTools, surfaceTools } from "./tools/surfacing.ts";
+export { filterTools } from "./tools/surfacing.ts";
 export { estimateCost } from "./usage/cost.ts";
 export type { TokenUsage } from "./usage/types.ts";

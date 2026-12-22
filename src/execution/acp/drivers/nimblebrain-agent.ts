@@ -74,6 +74,10 @@ export function agentSessionMeta(run: ResolvedRun): Record<string, unknown> {
       maxIterations: run.config.maxIterations,
       maxInputTokens: run.config.maxInputTokens,
       maxOutputTokens: run.config.maxOutputTokens,
+      // The gateway's grant as the session's token budget, so the agent stops
+      // short of it with an answer rather than being refused mid-task. Sent to
+      // a 1.0 agent too, which ignores an option its contract does not name.
+      ...(run.tokenBudget !== undefined ? { tokenBudget: run.tokenBudget } : {}),
       ...(run.config.thinking ? { thinking: run.config.thinking } : {}),
       compaction: run.compaction ?? false,
     },
@@ -123,11 +127,12 @@ export function agentModelFailure(err: unknown): AcpModelFailure | undefined {
     });
     return undefined;
   }
-  const { status, reason } = failure as { status: number; reason?: string };
+  const { status, reason, kind } = failure as { status: number; reason?: string; kind?: string };
   const calls = reportedCalls(meta);
   return {
     status,
     ...(reason !== undefined ? { reason } : {}),
+    ...(kind !== undefined ? { kind } : {}),
     outcome: calls ? { calls } : {},
   };
 }

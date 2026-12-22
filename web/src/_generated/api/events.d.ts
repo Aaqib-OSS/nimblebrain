@@ -191,7 +191,12 @@ export interface StreamErrorEvent {
     /**
      * Machine-readable error code: `model_auth_failed` when the agent called one
      * of the installation's model providers and its API key was rejected
-     * (retrying cannot succeed), `buffer_overflow` when the turn hit the per-run
+     * (retrying cannot succeed), a model call the provider failed by what its
+     * status says: `model_rate_limited` (429), `model_overloaded` (503, 529),
+     * `model_request_too_large` (413, retrying cannot fix it),
+     * `model_provider_error` (any other 5xx) or `model_request_refused` (any
+     * other status), each with a plain message and never the provider's body,
+     * `buffer_overflow` when the turn hit the per-run
      * event cap, `agent_unreachable` when the runtime's agent worker did not
      * answer, `agent_busy` when every agent worker stayed at its session cap
      * (retrying in a moment can succeed), `agent_model_unavailable` when the
@@ -216,12 +221,6 @@ export interface ChatStartEvent {
 export interface TextDeltaEvent {
     runId: string;
     text: string;
-}
-/** The model began streaming a tool call's arguments. */
-export interface ToolPreparingEvent {
-    runId: string;
-    id: string;
-    name: string;
 }
 /** A tool call is about to execute, with the input as the model sent it. */
 export interface ToolStartEvent {
@@ -290,8 +289,6 @@ export interface LlmDoneEvent {
     content: unknown[];
     usage: TokenUsage;
     llmMs: number;
-    ttftMs?: number;
-    estimatedInputTokens: number;
     finishReason: FinishReason;
     finishReasonRaw?: string;
     /** Content an external agent's turn produced, recorded for replay: not a model call. */
@@ -303,7 +300,7 @@ export interface SkillsLoadedEvent {
     skills: SkillsLoadedEntry[];
     totalTokens: number;
 }
-/** The frames the runtime builds for a turn itself; every other run frame is a forwarded engine event. */
+/** The frames the runtime builds for a turn itself; every other run frame is a forwarded run event. */
 export type TurnFrame = "user.message" | "done" | "cancelled" | "error";
 /** The stream's control frames, which carry no turn content. */
 export type ControlFrame = "subscribed" | "heartbeat";
@@ -318,7 +315,6 @@ export interface ConversationStreamEvents {
     "chat.start": ChatStartEvent;
     "text.delta": TextDeltaEvent;
     "reasoning.delta": TextDeltaEvent;
-    "tool.preparing": ToolPreparingEvent;
     "tool.start": ToolStartEvent;
     "tool.done": ToolDoneEvent;
     "llm.done": LlmDoneEvent;

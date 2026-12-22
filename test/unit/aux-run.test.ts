@@ -3,7 +3,7 @@ import type { LanguageModelV4CallOptions } from "@ai-sdk/provider";
 import { agentRuntimeFailuresTotal } from "../../src/api/metrics.ts";
 import type { AgentRuntime, ResolvedRun, RunIO } from "../../src/execution/types.ts";
 import type { CompletionRequest } from "../../src/history/completion.ts";
-import type { EngineEvent } from "../../src/run/types.ts";
+import type { RunEvent } from "../../src/run/types.ts";
 import {
   completeOnRuntime,
   type InternalRunCredential,
@@ -14,16 +14,11 @@ import { scriptedAgentRuntime } from "../helpers/acp/scripted-model-agent.ts";
 import { createMockModel } from "../helpers/mock-model.ts";
 
 /** A runtime that answers every run with `answer`, reporting one model call as `reported`. */
-function answering(
-  answer: string,
-  opts: { reported?: string; usage?: "reported" | "measured"; ownModel?: string } = {},
-) {
+function answering(answer: string, opts: { reported?: string; ownModel?: string } = {}) {
   const seen: { run?: ResolvedRun; tools?: number; agentRuntime?: string } = {};
   const runtime: AgentRuntime = {
     id: "worker",
     capabilities: {
-      usage: opts.usage ?? "reported",
-      promotesTools: false,
       ...(opts.ownModel ? { ownModel: opts.ownModel } : {}),
     },
     async execute(run: ResolvedRun, io: RunIO) {
@@ -32,7 +27,7 @@ function answering(
       seen.agentRuntime = getRequestContext()?.agentRuntime;
       const usage = { inputTokens: 12, outputTokens: 3 };
       if (opts.reported) {
-        const done: EngineEvent = {
+        const done: RunEvent = {
           type: "llm.done",
           data: {
             runId: run.runId,
@@ -40,8 +35,6 @@ function answering(
             content: [],
             usage,
             llmMs: 0,
-            ttftMs: null,
-            estimatedInputTokens: 0,
             finishReason: "stop",
           },
         };
@@ -124,15 +117,6 @@ describe("completeOnRuntime", () => {
     expect(out.model).toBe("own-sub");
   });
 
-  test("a runtime NimbleBrain measures names no runtime on the usage", async () => {
-    const { runtime, seen } = answering("ok", { usage: "measured" });
-    const out = await inTurn(() =>
-      completeOnRuntime({ runtime, model: "m:x", source: "compaction" })(request()),
-    );
-    expect(out.runtime).toBeUndefined();
-    expect(seen.agentRuntime).toBeUndefined();
-  });
-
   test("a reporting runtime executes in the cause's context stamped with its id", async () => {
     const { runtime, seen } = answering("ok");
     await inTurn(() => completeOnRuntime({ runtime, model: "m:x", source: "title" })(request()));
@@ -209,7 +193,7 @@ describe("a failed internal run", () => {
   test("counts in nb_agent_runtime_failures_total under its source", async () => {
     const runtime: AgentRuntime = {
       id: "worker",
-      capabilities: { usage: "reported", promotesTools: false },
+      capabilities: {},
       async execute(run, io) {
         io.events.emit({
           type: "run.error",

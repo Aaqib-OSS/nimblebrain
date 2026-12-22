@@ -15,13 +15,7 @@
  */
 
 import type { Message } from "../conversation/message.ts";
-import type {
-  EngineConfig,
-  EngineResult,
-  EventSink,
-  ToolRouter,
-  ToolSchema,
-} from "../run/types.ts";
+import type { EventSink, RunConfig, RunResult, ToolRouter, ToolSchema } from "../run/types.ts";
 import type { TokenUsage } from "../usage/types.ts";
 
 /**
@@ -37,21 +31,6 @@ export interface RuntimeCapabilities {
    * runtime takes none.
    */
   modelCredential?: "session" | "process";
-  /**
-   * Who counts the runtime's model calls. `measured`: NimbleBrain, from the
-   * calls it makes itself. `reported`: the agent, whose count the door
-   * records as its own, naming the runtime on each usage ledger line
-   * (ADR-0056).
-   */
-  usage: "measured" | "reported";
-  /**
-   * The runtime starts a run with the door's surfaced tools (`ResolvedRun.tools`)
-   * and lets the model add a proxied one with `nb__manage_tools`. Without it,
-   * the run gets a fixed list (the kernel tools and `nb__call_tool`) and calls
-   * every other tool it may call through `nb__call_tool`, so its list, and the
-   * agent's cached prompt, never change during a conversation (ADR-0080).
-   */
-  promotesTools: boolean;
   /**
    * The model id the runtime's runs are recorded under, for an agent that
    * brings its own access to models (a vendor's CLI signed in to a person's
@@ -92,19 +71,19 @@ export interface ResolvedRun {
    */
   messages: Message[];
   /**
-   * The tools the model is sent at the start of the run: the surfaced set when
-   * the runtime promotes, else the fixed list with `nb__call_tool`.
+   * The tools the model is sent: the fixed list with `nb__call_tool`, through
+   * which it calls every other tool it may (ADR-0080).
    */
   tools: ToolSchema[];
   /**
    * The run's model, limits, thinking and cancellation signal, plus its tool
-   * policy (`hooks`, `toolPromotion`, the supervisor, bound skills). A runtime
+   * policy (`hooks`, `isToolEligible`, the supervisor, bound skills). A runtime
    * reads `model`, `maxIterations`,
    * `maxInputTokens`, `maxOutputTokens`, `thinking` and `signal`; of the
    * policy, only what applies at the tool boundary reaches it
    * (`src/execution/tool-projection.ts`).
    */
-  config: EngineConfig;
+  config: RunConfig;
   /**
    * Whether the run may fold its own history mid-turn, and with which model.
    * Absent, it may not: the door allows a fold only where there is a
@@ -118,6 +97,16 @@ export interface ResolvedRun {
    * run key.
    */
   modelCredential?: string;
+  /**
+   * The tokens, input and output, the run's model calls may spend: the grant
+   * its model credential carries, the least of its accounts' shares and its
+   * input-token cap (`openSpendAccounts`). The gateway enforces it; a runtime
+   * whose agent can stop short of it passes it on as the session's token
+   * budget, so the agent writes its answer before the gateway refuses a call.
+   * Present only beside the credential that carries it, so only on a run the
+   * gateway holds.
+   */
+  tokenBudget?: number;
   /**
    * The door's own model work (a title, a history summary), not a turn: no
    * tools, one iteration, no conversation, thinking off
@@ -138,7 +127,7 @@ export interface RunIO {
   tools: ToolRouter;
   /**
    * The run's sinks: the conversation log, the browser stream, telemetry. A
-   * runtime emits the engine's event vocabulary here (`EngineEventPayloads`),
+   * runtime emits the run's event vocabulary here (`RunEventPayloads`),
    * stamped with {@link ResolvedRun.runId}.
    */
   events: EventSink;
@@ -188,5 +177,5 @@ export interface AgentRuntime {
    * failure, after emitting `run.error`, and on cancellation after emitting
    * `run.done` with stopReason `cancelled`, as the engine does.
    */
-  execute(run: ResolvedRun, io: RunIO): Promise<EngineResult>;
+  execute(run: ResolvedRun, io: RunIO): Promise<RunResult>;
 }

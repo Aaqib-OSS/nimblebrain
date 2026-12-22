@@ -86,7 +86,21 @@ interface ScriptedSession {
   maxInputTokens: number | undefined;
   thinking: unknown;
   compaction: unknown;
+  /** The token budget the session was told, when the runtime sent one. */
+  tokenBudget: number | undefined;
 }
+
+/**
+ * The least output nimblebrain-agent sends a call with under a token budget: a
+ * call the budget cannot pay for that much past its input is not sent.
+ */
+const MIN_BUDGETED_OUTPUT_TOKENS = 256;
+
+/** The final-step reminder nimblebrain-agent adds when the budget is near. */
+export const FINAL_STEP_REMINDER =
+  "<system-reminder>This is your final step. Do NOT call any more tools. " +
+  "Give your final answer now with what you have; if anything remains " +
+  "unfinished, say so within that answer.</system-reminder>";
 
 /** The protocol a provider speaks, as nimblebrain-agent lists it. */
 function providerProtocol(providerId: string): acp.LlmProtocol {
@@ -179,6 +193,8 @@ interface Session extends ScriptedSession {
   /** Tools reached through the call tool whose instructions this session has read. */
   read: Set<string>;
   turn?: AbortController;
+  /** Tokens, input and output, every model call of the session has spent. */
+  spent: number;
 }
 
 export function createScriptedModelAgent(
@@ -200,7 +216,7 @@ export function createScriptedModelAgent(
         sessionCapabilities: { systemPrompt: { mode: { override: {} } } },
       },
       agentInfo: { name: "scripted-model", version: "1" },
-      _meta: { [AGENT_CONTRACT_META_KEY]: `${AGENT_CONTRACT_MAJOR}.0` },
+      _meta: { [AGENT_CONTRACT_META_KEY]: `${AGENT_CONTRACT_MAJOR}.1` },
     }))
     .onRequest(acp.methods.agent.providers.list, () => ({
       providers: (providers?.list ?? []).map((providerId) => ({
@@ -241,6 +257,8 @@ export function createScriptedModelAgent(
           typeof options.maxInputTokens === "number" ? options.maxInputTokens : undefined,
         thinking: options.thinking,
         compaction: options.compaction,
+        tokenBudget: typeof options.tokenBudget === "number" ? options.tokenBudget : undefined,
+        spent: 0,
         router,
         tools: await router.availableTools(),
         read: new Set(),
@@ -254,6 +272,7 @@ export function createScriptedModelAgent(
         maxInputTokens: session.maxInputTokens,
         thinking: session.thinking,
         compaction: session.compaction,
+        tokenBudget: session.tokenBudget,
       });
       const sessionId = crypto.randomUUID();
       sessions.set(sessionId, session);
@@ -281,14 +300,30 @@ export function createScriptedModelAgent(
         ...session.history,
         { role: "user", content: ctx.params.prompt.flatMap(userPart) },
       ];
+      // Every call of the turn draws on the session's budget, summaries included.
+      const spentBefore = session.spent;
+      const spentNow = () => spentBefore + tokensOf(calls);
       try {
         for (let iteration = 0; iteration < session.maxIterations; iteration++) {
           await foldIfOver(model, session, messages, turn.signal, calls);
+          session.spent = spentNow();
+          // Under a budget, as nimblebrain-agent holds one: stop before a call
+          // the budget cannot pay for, and remind the model on the call before.
+          const near = budgetStep(session, calls);
+          if (near === "refused") return answer("spend_limit");
           const gate = providers?.gate;
           if (gate && !gate.admit(authorization)) {
             throw Object.assign(new Error("rate limit exceeded"), { statusCode: 429 });
           }
-          const step = await callModel(model, session, messages, turn.signal, send, calls);
+          const step = await callModel(
+            model,
+            session,
+            near === "final" ? withFinalStepReminder(messages) : messages,
+            turn.signal,
+            send,
+            calls,
+          );
+          session.spent = spentNow();
           const last = calls.at(-1);
           if (gate && last) {
             gate.charge(authorization, last.usage.inputTokens + last.usage.outputTokens);
@@ -333,6 +368,32 @@ export function createScriptedModelAgent(
         sessions.clear();
       });
     });
+}
+
+/** The tokens, input and output, of every call reported. */
+function tokensOf(calls: ReportedCall[]): number {
+  return calls.reduce((sum, c) => sum + c.usage.inputTokens + c.usage.outputTokens, 0);
+}
+
+/**
+ * Whether the session's budget lets the next call go (`go`), lets it go as the
+ * last likely one (`final`: it and one more of its size would not fit), or
+ * refuses it. A call's size is the previous call's input plus at least the
+ * least output a call is sent with. No budget: always `go`.
+ */
+function budgetStep(session: Session, calls: ReportedCall[]): "go" | "final" | "refused" {
+  if (session.tokenBudget === undefined) return "go";
+  const left = session.tokenBudget - session.spent;
+  const last = calls.findLast((c) => c.purpose === "turn")?.usage;
+  const input = last?.inputTokens ?? 0;
+  if (left - input < MIN_BUDGETED_OUTPUT_TOKENS) return "refused";
+  const size = input + Math.max(last?.outputTokens ?? 0, MIN_BUDGETED_OUTPUT_TOKENS);
+  return 2 * size > left ? "final" : "go";
+}
+
+/** The messages with the final-step reminder as a user message at their end. */
+function withFinalStepReminder(messages: Message[]): Message[] {
+  return [...messages, { role: "user", content: [{ type: "text", text: FINAL_STEP_REMINDER }] }];
 }
 
 type AssistantContent = Extract<Message, { role: "assistant" }>["content"];
@@ -685,17 +746,27 @@ function totalOf(calls: ReportedCall[]): TokenUsage {
   return total;
 }
 
+/** The 400 text by which a provider refuses a key (Gemini's, xAI's), as nimblebrain-agent reads it. */
+const KEY_REFUSAL_400 = /API_KEY_INVALID|API key not valid|Incorrect API key/;
+
 /**
  * A failed model call as the agent reports it: an error with an HTTP status
  * (an AI SDK `APICallError`) carries the contract's model error and the usage
- * of the calls before it; anything else fails the turn as it is.
+ * of the calls before it; anything else fails the turn as it is. A refused key
+ * (401, or a 400 in Gemini's or xAI's words) is classified `kind: "auth"`, as
+ * nimblebrain-agent classifies it.
  */
 function modelError(err: unknown, calls: ReportedCall[]): unknown {
   const status = (err as { statusCode?: unknown } | null)?.statusCode;
   if (typeof status !== "number") return err;
   const reason = err instanceof Error ? err.message : undefined;
+  const keyRefused = status === 401 || (status === 400 && KEY_REFUSAL_400.test(reason ?? ""));
   return new acp.RequestError(-32603, reason ?? "model call failed", {
-    [AGENT_MODEL_ERROR_KEY]: { status, ...(reason ? { reason } : {}) },
+    [AGENT_MODEL_ERROR_KEY]: {
+      status,
+      ...(reason ? { reason } : {}),
+      ...(keyRefused ? { kind: "auth" } : {}),
+    },
     [AGENT_USAGE_META_KEY]: { calls, total: totalOf(calls) },
   });
 }

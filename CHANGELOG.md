@@ -2,6 +2,55 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A model call the provider fails shows a plain message in chat (rate limited, overloaded, request too large, provider error, refused) with its own stream error code, instead of the provider's raw body, which goes to the log ([observability](https://docs.nimblebrain.ai/deploy/observability/#model-call-failures)).
+
+## [0.101.0] - 2026-12-22
+
+The run vocabulary loses what only the in-process engine used: tool promotion, events no runtime emits, and the `Engine*` names. **API consumers:** read Breaking.
+
+### Breaking
+
+- `nb__manage_tools` is gone from the tool list, `/mcp` included, where it always failed. The root package no longer exports `surfaceTools` or `MAX_PROMOTED_TOOLS`; `ToolPromotionControls` and `ToolPromotionResult` are gone, `EngineConfig.toolPromotion` is a top-level `isToolEligible`, and `composeSystemPrompt` no longer takes `hasProxiedTools`.
+- The conversation event stream no longer declares `tool.preparing`, and `llm.done` no longer carries `estimatedInputTokens`; no runtime produced either.
+- Root type exports renamed: `EngineConfig`, `EngineEvent`, `EngineEventType`, `EngineHooks` and `EngineResult` are now `RunConfig`, `RunEvent`, `RunEventType`, `RunHooks` and `RunResult`.
+
+### Changed
+
+- Run log lines are prefixed `[run]`, not `[engine]`.
+
+### Fixed
+
+- A turn on Anthropic with extended thinking no longer fails with "thinking blocks in the latest assistant message cannot be modified" when a late chunk of text arrives after a tool call starts ([#2532](https://github.com/NimbleBrainInc/nimblebrain/pull/2532)).
+- Runs on the worker use `nimblebrain-agent` v0.9.1: an interrupted tool batch is completed before the next prompt, and in-turn tool calls stay in order behind streamed text ([#2536](https://github.com/NimbleBrainInc/nimblebrain/pull/2536)).
+- Datasets answers ground every figure in their prose in a SQL result, and count filtered rows with `count(*)` ([#2531](https://github.com/NimbleBrainInc/nimblebrain/pull/2531)).
+- `nb__search` on `/mcp` no longer tells a client to activate tools with a tool it cannot use.
+
+### Removed
+
+- The `nb_tool_promotions_total` metric and the `tool.promoted` / `tool.released` workspace-log events.
+- The `nb_llm_input_tokens_estimated_total` metric, which no run increments.
+
+## [0.100.0] - 2026-12-21
+
+### Added
+
+- A budgeted run tells its agent worker its token budget (`tokenBudget`, `nimblebrain-agent` contract 1.1), so the worker warns the model near the end and the run ends with an answer instead of the gateway's refusal (`spend_limit`) ([#2526](https://github.com/NimbleBrainInc/nimblebrain/pull/2526)).
+
+### Changed
+
+- Runs on the worker use `nimblebrain-agent` v0.9.0: a message's tool writes run before its reads, the loop guard counts each wrapped tool on its own, and an interrupted turn's history is closed before the next prompt ([#2527](https://github.com/NimbleBrainInc/nimblebrain/pull/2527)).
+- A refused API key is recognized from the worker's report (`kind: "auth"`) for every provider, so a bad xAI key now shows "check your API key" too ([#2527](https://github.com/NimbleBrainInc/nimblebrain/pull/2527)).
+
+### Fixed
+
+- A model call that fails on a worker counts in the LLM error-rate metric again, and the calls a failed turn made before it are billed ([#2524](https://github.com/NimbleBrainInc/nimblebrain/pull/2524)).
+
+### Removed
+
+- The `nb_llm_ttft_seconds` metric: a worker reports no time to first token; the model gateway exports it per tenant ([#2524](https://github.com/NimbleBrainInc/nimblebrain/pull/2524)).
+
 ## [0.99.0] - 2026-12-20
 
 Every run executes on an agent worker: the in-process engine is gone and the runtime makes no model call of its own (ADR-0088). **Read [Upgrading from v0.98.x](#upgrading-from-v098x) if you self-host.**

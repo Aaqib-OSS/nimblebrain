@@ -279,9 +279,9 @@ export interface RunHandle {
   skillName: string | null;
   toolCalls: ChatResult["toolCalls"];
   stopReason: string;
-  /** The last model call's unified finish reason. See `EngineResult.finishReason`. */
+  /** The last model call's unified finish reason. See `RunResult.finishReason`. */
   finishReason?: string;
-  /** The last model call's provider-native stop reason. See `EngineResult.finishReasonRaw`. */
+  /** The last model call's provider-native stop reason. See `RunResult.finishReasonRaw`. */
   finishReasonRaw?: string;
   /**
    * The account that stopped the run, when `stopReason` is `spend_limit`. With
@@ -295,7 +295,7 @@ export interface RunHandle {
    * have paid, else `exhausted` (`SpendHold.stopOf`).
    */
   spendStop?: "exhausted" | "reserved";
-  /** See `EngineResult.wrapUpLimit`. */
+  /** See `RunResult.wrapUpLimit`. */
   wrapUpLimit?: WrapUpLimit;
   usage: TurnUsage;
   /** The run's cost in USD; see `ChatResult.costUsd`. */
@@ -325,8 +325,6 @@ export interface RunHandle {
 export interface RunComposition {
   /** The ACTIVE tool set the model sees. */
   tools: ToolSchema[];
-  /** Whether anything was pushed to the proxy tier (the prompt says so). */
-  hasProxiedTools: boolean;
   /** The skill a trigger phrase matched, composed into the prompt. */
   skill: Skill | null;
   /** The match itself, which also carries the phrase, for load telemetry. */

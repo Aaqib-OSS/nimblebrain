@@ -158,6 +158,7 @@ import {
 import { defaultModelFor, FALLBACK_DEFAULT_MODEL } from "../model/default-model.ts";
 import { MODEL_GATEWAY_BUDGET_ACCOUNT } from "../model/gateway-refusal.ts";
 import { ModelAuthError } from "../model/model-auth.ts";
+import { ModelCallError } from "../model/model-call-error.ts";
 import { isQualifiedModelId, requireQualifiedModelId } from "../model/model-id.ts";
 import {
   assertProvidersConfig,
@@ -238,14 +239,13 @@ import type {
   ConnectorSkillCandidate,
   ContextAssembledPayload,
   ContextAssembledSource,
-  EngineConfig,
-  EngineEvent,
-  EngineHooks,
-  EngineResult,
   EventSink,
+  RunConfig,
+  RunEvent,
+  RunHooks,
+  RunResult,
   SkillsLoadedPayload,
   ThinkingEffort,
-  ToolPromotionResult,
   ToolResult,
   ToolRouter,
   ToolSchema,
@@ -347,7 +347,7 @@ import {
   announceResourceListChangedFor,
   relayIdentitySourceNotifications,
 } from "../tools/server-notifications.ts";
-import { callToolSurface, FILES_READ, suggestedTools, surfaceTools } from "../tools/surfacing.ts";
+import { callToolSurface, FILES_READ, suggestedTools } from "../tools/surfacing.ts";
 import {
   createSystemTools,
   READ_RESOURCE_TOOL,
@@ -470,7 +470,7 @@ import { resolveMaxOutputTokens } from "./resolve-max-output-tokens.ts";
 import { resolveMessageBudget } from "./resolve-message-budget.ts";
 import { resolveThinking } from "./resolve-thinking.ts";
 import { tokenEstimateCorrection } from "./token-estimate-correction.ts";
-import { isToolEligibleForPromotion } from "./tool-eligibility.ts";
+import { isToolEligible } from "./tool-eligibility.ts";
 import { foldVolatileHead, sendTurnContext } from "./turn-context.ts";
 import { openWorkQueue } from "./work-queue.ts";
 
@@ -777,7 +777,7 @@ function globalSkillDir(config: RuntimeConfig): string {
 /** Multi-event sink that fans out to multiple sinks. */
 class MultiEventSink implements EventSink {
   constructor(private sinks: EventSink[]) {}
-  emit(event: EngineEvent): void {
+  emit(event: RunEvent): void {
     for (const sink of this.sinks) sink.emit(event);
   }
 }
@@ -877,7 +877,7 @@ export class Runtime {
   private skillMatcher: SkillMatcher;
   private config: RuntimeConfig;
   private contextSkills: Skill[];
-  private hooks: EngineHooks;
+  private hooks: RunHooks;
   private defaultEvents: EventSink;
   private lifecycle: ConnectorLifecycleManager;
   private placementRegistry: PlacementRegistry;
@@ -1060,7 +1060,7 @@ export class Runtime {
 
   /**
    * Server-authoritative, replayable log of in-flight turns. Detached web
-   * chats run through {@link startTurn}; their engine events are published
+   * chats run through {@link startTurn}; their run events are published
    * here so any viewer (live, reconnecting, or cross-tab) can replay + tail.
    * The turn's cancellation lives here too — client disconnect does NOT abort.
    */
@@ -1081,7 +1081,7 @@ export class Runtime {
     skillMatcher: SkillMatcher,
     config: RuntimeConfig,
     contextSkills: Skill[],
-    hooks: EngineHooks,
+    hooks: RunHooks,
     defaultEvents: EventSink,
     lifecycle: ConnectorLifecycleManager,
     placementRegistry: PlacementRegistry,
@@ -1437,7 +1437,7 @@ export class Runtime {
       };
     };
     const features = resolveFeatures(config.features);
-    const hooks: EngineHooks = {
+    const hooks: RunHooks = {
       beforeToolCall: createPrivilegeHook(gate, events, features),
       // `transformContext` is intentionally NOT set here. It is composed
       // per-request in `chat()` because the message budget depends on
@@ -1457,28 +1457,13 @@ export class Runtime {
 
     // Build management tool contexts using the identity holder + stores from task 001
     const manageUsersCtx = { getIdentity, userStore, provider: identityProvider };
-    const noActiveToolPromotionRun = (toolName: string): ToolPromotionResult => ({
-      ok: false,
-      toolName,
-      changed: false,
-      reason: "no_active_run",
-      message: "Tool promotion tools can only be called during an active agent run.",
-    });
-    const toolPromotionCtx = {
-      addTool: async (toolName: string) =>
-        (await getRequestContext()?.toolPromotion?.addTool(toolName)) ??
-        noActiveToolPromotionRun(toolName),
-      removeTool: (toolName: string) =>
-        getRequestContext()?.toolPromotion?.removeTool(toolName) ??
-        noActiveToolPromotionRun(toolName),
-    };
     const isToolEligibleForCurrentRequest = (tool: ToolSchema): boolean => {
       const ctx = getRequestContext();
       return (
         (!ctx?.isToolAllowed || ctx.isToolAllowed(tool.name)) &&
         (!ctx?.unattended ||
           !isUnattendedForbiddenTool(tool.name, (name) => rt.isUnattendedRefused(name))) &&
-        isToolEligibleForPromotion(tool, ctx?.identity?.orgRole, features)
+        isToolEligible(tool, ctx?.identity?.orgRole, features)
       );
     };
     const toolEligibilityCtx = { isToolEligible: isToolEligibleForCurrentRequest };
@@ -1581,7 +1566,6 @@ export class Runtime {
         runtime: rt,
         manageUsersCtx,
         manageWorkspacesCtx,
-        toolPromotionCtx,
         toolEligibilityCtx,
       });
       rt._systemSource = systemTools;
@@ -1993,7 +1977,7 @@ export class Runtime {
   //
   // `startTurn` runs a chat turn to completion regardless of the caller's
   // connection. The conversation id is resolved up front and returned
-  // immediately; the engine run continues in the background, publishing every
+  // immediately; the run continues in the background, publishing every
   // event to the RunBus. Clients are viewers — they replay buffered events via
   // `getTurnReplay` then tail live ones via the `onTurnEvent` SSE fan-out.
   // Client disconnect does NOT abort; only `cancelTurn` (Stop) does.
@@ -2215,6 +2199,7 @@ export class Runtime {
           this.publishTurnEvent(turnKey, "error", {
             error:
               err instanceof ModelAuthError ||
+              err instanceof ModelCallError ||
               err instanceof AgentRuntimeError ||
               err instanceof BudgetNeedsGatewayError ||
               err instanceof BudgetNeedsGrantsError
@@ -2268,14 +2253,14 @@ export class Runtime {
   }
 
   /**
-   * EventSink that forwards a turn's engine events into the RunBus, verbatim,
+   * EventSink that forwards a turn's run events into the RunBus, verbatim,
    * when its viewers receive them (`isStreamedRunEvent`).
    * `src/api/schemas/events-drift-guard.ts` holds each forwarded payload to its
    * `ConversationStreamEvents` entry.
    */
   private createRunBusSink(key: string): EventSink {
     return {
-      emit: (event: EngineEvent) => {
+      emit: (event: RunEvent) => {
         if (!isStreamedRunEvent(event)) return;
         this.publishToRunBus(key, event.type, event.data);
       },
@@ -2671,14 +2656,13 @@ export class Runtime {
       briefingWsId,
       activeWorkspace,
       carry: carryOf(recordedHistory, userMessage),
-      promotesTools: agentRuntime.capabilities.promotesTools,
     });
     const { tools, skill, systemPrompt, stableSystem, volatileHead } = composed;
 
     // ── The budget ──────────────────────────────────────────────────────────
     // Resolved against the run's model so the cap fits that model's own
     // ceiling. `maxOutputTokens` is not an input to `resolveThinking` — it
-    // reaches the engine on EngineConfig, which is the only layer that knows
+    // reaches the engine on RunConfig, which is the only layer that knows
     // whether the provider meters thinking in tokens at all.
     const resolvedMaxOutputTokens = resolveMaxOutputTokens({
       configValue: this.config.maxOutputTokens,
@@ -2732,7 +2716,7 @@ export class Runtime {
     // org/workspace/user + connector always-on; vendored core excluded).
     const composedSkills = composedSkillNames(composed);
     // The tools a run calls read the composed skills from its request context.
-    const runCtx = runRequestContext(reqCtx, composedSkills, agentRuntime);
+    const runCtx = runRequestContext(reqCtx, composedSkills);
     const skillsLoaded = buildSkillsLoadedPayload(
       collectLoadedSkills({
         trigger: composed.skillMatch,
@@ -2744,7 +2728,7 @@ export class Runtime {
     // the volatile head moves to the latest user message for caching, but its
     // tokens still belong to the `system_prompt` source in this digest.
     const latestUser = messages.findLast((message) => message.role === "user");
-    const engineSystem = sendTurnContext({
+    const runSystem = sendTurnContext({
       stored: effectiveHistory,
       messages,
       stableSystem,
@@ -2774,7 +2758,7 @@ export class Runtime {
       ceilingMs: this.getRunsConfig().maxRunDurationMs,
       runtimeId: agentRuntime.id,
     });
-    const engineConfig = this.buildTurnEngineConfig({
+    const runConfig = this.buildTurnRunConfig({
       model: spec.model,
       requestMaxIterations: spec.budget.maxIterations,
       maxInputTokens: messageBudget.budget,
@@ -2809,7 +2793,7 @@ export class Runtime {
     const sinks = [
       ...this.buildRunSinks(spec, binding, partial.sink),
       deliveries.sink,
-      { emit: (event: EngineEvent) => settle?.emit(event) },
+      { emit: (event: RunEvent) => settle?.emit(event) },
     ];
 
     // ── The engine ──────────────────────────────────────────────────────────
@@ -2828,7 +2812,7 @@ export class Runtime {
     // level anymore; we store the (call.id → wsId) mapping at dispatch time and
     // read it when the event fires.
     const perCallWorkspaceMap = new Map<string, string>();
-    const engineSink = new MultiEventSink(
+    const runSink = new MultiEventSink(
       sinks.map((inner) => this._wrapSinkWithWorkspaceAttribution(inner, perCallWorkspaceMap)),
     );
     const identityToolRouter = this._buildIdentityToolRouter({
@@ -2846,7 +2830,8 @@ export class Runtime {
     // (overlays, file store) and the wrong one for per-call data. Per-call
     // handlers should take a `WorkspaceContext` argument from the dispatch
     // path instead.
-    engineConfig.toolPromotion = this.buildToolPromotionFactory();
+    runConfig.isToolEligible = (tool) =>
+      isToolEligible(tool, getRequestContext()?.identity?.orgRole, this._features);
 
     // ── The spend accounts ──────────────────────────────────────────────────
     // Held open for exactly as long as the engine runs, so a balance shared
@@ -2866,7 +2851,7 @@ export class Runtime {
     // Root span for the run — the common chokepoint for every entry point.
     // Opened inside runWithRequestContext so the verified identity is in scope;
     // the tool.dispatch spans nest under it.
-    let result: EngineResult;
+    let result: RunResult;
     try {
       result = await runWithRequestContext(agentExecutionContext(runCtx, agentRuntime), () =>
         withSpan(
@@ -2882,10 +2867,10 @@ export class Runtime {
               {
                 runId,
                 conversationId,
-                system: engineSystem,
+                system: runSystem,
                 messages,
                 tools,
-                config: engineConfig,
+                config: runConfig,
                 // The agent folds its own history mid-turn, as the door folds
                 // between turns: only with compaction on and a conversation to
                 // bill the summary to.
@@ -2902,7 +2887,7 @@ export class Runtime {
               },
               {
                 tools: identityToolRouter,
-                events: engineSink,
+                events: runSink,
                 billSummary: (model, usage, llmMs) =>
                   binding
                     ? this.billCompactionUsage(
@@ -2923,7 +2908,7 @@ export class Runtime {
       // a run with no conversation has nothing else holding its events, so
       // returning what it accomplished (tagged `aborted`, letting the caller
       // classify timeout-vs-cancel from its own signal) beats abandonment.
-      if (!isReportableAbort(spec, engineConfig.signal)) throw err;
+      if (!isReportableAbort(spec, runConfig.signal)) throw err;
       return {
         runId,
         conversationId,
@@ -2993,7 +2978,7 @@ export class Runtime {
     workspaceId: string,
     deadline: RunDeadline,
     grant: number | undefined,
-  ): { modelCredential?: string } {
+  ): { modelCredential?: string; tokenBudget?: number } {
     if (!this.mintsModelCredential(agentRuntime)) return {};
     return {
       modelCredential: this._runKey.mintModelCredential({
@@ -3002,6 +2987,9 @@ export class Runtime {
         ...(deadline.limitMs !== undefined ? { maxRunDurationMs: deadline.limitMs } : {}),
         ...(grant !== undefined ? { grant } : {}),
       }),
+      // The agent is told the grant its credential carries, as its token
+      // budget, and only then.
+      ...(grant !== undefined ? { tokenBudget: grant } : {}),
     };
   }
 
@@ -3026,14 +3014,6 @@ export class Runtime {
           ? runKey.mintModelCredential({ runId: subject, workspaceId, maxRunDurationMs: boundMs })
           : undefined,
     });
-  }
-
-  /**
-   * Whether a chat's runtime promotes tools (`RuntimeCapabilities.promotesTools`):
-   * what a chat's prompt says about reaching an unlisted tool follows it.
-   */
-  chatPromotesTools(): boolean {
-    return this.agentRuntimes.select(this.config.execution?.default).capabilities.promotesTools;
   }
 
   /**
@@ -3121,7 +3101,8 @@ export class Runtime {
    * The prompt a run reasons with, and the tool surface it reasons over.
    *
    * One phase, because both follow from the trigger match: the matched skill
-   * composes into the prompt, and its `allowed-tools` feeds `surfaceTools`.
+   * composes into the prompt, and the tools its `allowed-tools` name are suggested
+   * at the end of it.
    *
    * Every pool it reads is read exactly once — the filesystem skill tiers, the
    * workspace's server-published connector skills, and the connector-overlay store
@@ -3135,8 +3116,6 @@ export class Runtime {
       activeWorkspace: Workspace | null;
       /** What the conversation already brought into context (ADR-0066). */
       carry: ConversationCarry;
-      /** Whether the run's runtime promotes tools (`RuntimeCapabilities.promotesTools`). */
-      promotesTools: boolean;
     },
   ): Promise<RunComposition> {
     const { attended, briefingWsId, activeWorkspace, carry } = ctx;
@@ -3215,17 +3194,10 @@ export class Runtime {
     // The partition is threaded into the catalog and candidates below, so
     // discovery happens once per run.
     //
-    // A run that uses the call tool excludes none: its system prompt is the same
-    // with and without an app in focus, so the skill stays in the catalog or the
-    // always-on text, and `focusedGuide` keeps it from being sent twice.
-    // Otherwise exclude only the ONE skill `<app-guide>` carries, resolved above
-    // — not the entered server (its other skills must still route by strategy),
-    // and not a same-pathed skill published by any other server.
-    const excludeSkill = guideSkillRef(focusedServerName, focusedSkillUri);
-    const connectorPoolRaw = await this.discoverConnectorSkillsByRole(
-      spec.workspaceId,
-      ctx.promotesTools && excludeSkill ? { excludeSkill } : {},
-    );
+    // No skill is excluded for the app in focus: the system prompt is the same
+    // with and without one, so the app's guide skill stays in the catalog or
+    // the always-on text, and `focusedGuide` keeps it from being sent twice.
+    const connectorPoolRaw = await this.discoverConnectorSkillsByRole(spec.workspaceId);
     // Connector guidance is mutable by name too — `listActivatableSkills` puts it
     // in the catalog the model reads, so it is a name the model will pass.
     const connectorPool = {
@@ -3233,7 +3205,11 @@ export class Runtime {
       capability: withoutSuppressed(connectorPoolRaw.capability, suppressed),
     };
 
-    const guide = focusedGuide(connectorPool, focusedApp, excludeSkill);
+    const guide = focusedGuide(
+      connectorPool,
+      focusedApp,
+      guideSkillRef(focusedServerName, focusedSkillUri),
+    );
     focusedApp = guide.focusedApp;
     const { guideSkill } = guide;
 
@@ -3268,24 +3244,14 @@ export class Runtime {
     // Skill) and load telemetry (`skillMatch`, which also carries the phrase).
     const skill = skillMatch?.skill ?? null;
 
-    // `focusedServerName` (the BARE source name that
-    // `surfaceTools.focusedServerName` matches) is computed in `resolveFocusedApp`.
-    // A fired phrase reaches here, but only bites when the matched skill declares
-    // `allowed-tools` — that is the one input `surfaceTools` reads off it, and it
-    // moves the tools block, which precedes the messages and is the run's most
-    // expensive cache bust. `synthesizeConnectorSkill` stamps no `allowedTools`, so a
-    // server-published skill firing does not move the block; a workspace-authored
-    // one that declares the field always could, before and after this.
-    //
-    // A runtime that does not promote gets the call tool's list instead, which
+    // `focusedServerName` (the BARE source name whose tools are suggested) is
+    // computed in `resolveFocusedApp`. The run gets the call tool's list, which
     // neither the match nor the focus nor the conversation changes; the tools
     // they point to are named in the per-turn head.
-    const { tools, hasProxiedTools, callTool } = runToolSurface(allTools, skill, {
+    const { tools, callTool } = runToolSurface(allTools, skill, {
       focusedServerName,
       requestAllowedTools: spec.input.allowedTools,
-      carriedTools: carry.calledTools,
       hasFiles: carry.hasFiles,
-      promotesTools: ctx.promotesTools,
     });
 
     // Per-user preferences, with the person's effective timezone.
@@ -3370,7 +3336,6 @@ export class Runtime {
       focusedApp,
       appState,
       prefs,
-      hasProxiedTools,
       workspaceContext,
       layer3Entries,
       attended ? "chat" : "task",
@@ -3384,7 +3349,6 @@ export class Runtime {
 
     return {
       tools,
-      hasProxiedTools,
       skill: matchedSkill,
       skillMatch: composedMatch,
       alwaysOnSkills: requestContextSkills,
@@ -3406,7 +3370,7 @@ export class Runtime {
   /**
    * The run's event-sink chain.
    *
-   * The engine returns cumulative usage and llmMs in its `EngineResult`; the
+   * The engine returns cumulative usage and llmMs in its `RunResult`; the
    * partial accumulator joins every run to price it call by call, and its
    * totals replace the engine's only for a run whose caller must still be told
    * what happened after an abort.
@@ -3419,7 +3383,7 @@ export class Runtime {
     const sinks: EventSink[] = spec.sink ? [spec.sink, this.defaultEvents] : [this.defaultEvents];
     if (binding) {
       // Conversations are workspace-owned: the conversation's event store is
-      // both the active sink for this run's engine events (it persists the
+      // both the active sink for this run's run events (it persists the
       // assistant turn as it streams, so there is no separate append after) and
       // a member of the chain.
       binding.store.setActiveConversation(binding.conversation.id);
@@ -3578,7 +3542,7 @@ export class Runtime {
    * override (carried on the RequestContext) applies here too. The rest of the
    * pipeline — cost aggregation, capability checks, the max-output and
    * thinking resolvers, provider-options shape, log lines — reads
-   * `engineConfig.model` and depends on it being qualified.
+   * `runConfig.model` and depends on it being qualified.
    *
    * Both request doors (chat and task) resolve through here; a second copy
    * is how the two drift.
@@ -3739,8 +3703,8 @@ export class Runtime {
         }
       : undefined;
 
-    // The focused-app match key is the BARE source name. Tools land in the active
-    // list as `<source>__<tool>`, and `surfaceTools.focusedServerName` matches with
+    // The focused-app match key is the BARE source name. Tools are named
+    // `<source>__<tool>`, and `suggestedTools`' `focusedServerName` matches with
     // `t.name.startsWith(prefix + "__")` — so the key has to be exactly what the
     // emitted names now carry. A `ws_<id>-` prefixed key would match nothing, and
     // the failure is silent: no tool would be recognised as belonging to the
@@ -3837,22 +3801,22 @@ export class Runtime {
       });
   }
 
-  /** Assemble the per-turn `EngineConfig` (present-only `thinking` / `signal`; `toolPromotion` is set by the caller). */
-  private buildTurnEngineConfig(opts: {
+  /** Assemble the per-turn `RunConfig` (present-only `thinking` / `signal`; `isToolEligible` is set by the caller). */
+  private buildTurnRunConfig(opts: {
     model: string;
     requestMaxIterations: number | undefined;
     maxInputTokens: number;
     maxRunInputTokens: number | undefined;
     maxOutputTokens: number;
-    thinking: EngineConfig["thinking"];
-    hooks: EngineHooks;
+    thinking: RunConfig["thinking"];
+    hooks: RunHooks;
     skillsLoaded: SkillsLoadedPayload;
     contextAssembled: ContextAssembledPayload;
-    connectorSkillCandidates: EngineConfig["connectorSkillCandidates"];
-    alreadyInjectedConnectorSkills: EngineConfig["alreadyInjectedConnectorSkills"];
-    schemaReads: EngineConfig["schemaReads"];
+    connectorSkillCandidates: RunConfig["connectorSkillCandidates"];
+    alreadyInjectedConnectorSkills: RunConfig["alreadyInjectedConnectorSkills"];
+    schemaReads: RunConfig["schemaReads"];
     signal: AbortSignal | undefined;
-  }): EngineConfig {
+  }): RunConfig {
     return {
       model: opts.model,
       maxIterations: opts.requestMaxIterations ?? this.getMaxIterations(),
@@ -3901,9 +3865,9 @@ export class Runtime {
   }): ToolRouter {
     const { identityId, workspaceId, perCallWorkspaceMap, attended } = opts;
     // An unattended run's tools are its owner's limit, so they bound what the run
-    // can reach (`runToolFilter`). A chat's `allowedTools` only sets the turn-start
-    // tools: the person is present, and a hidden tool stays promotable through
-    // `nb__manage_tools`.
+    // can reach (`runToolFilter`). A chat's `allowedTools` only sets the run's
+    // listed tools: the person is present, and an unlisted tool stays callable
+    // through `nb__call_tool`.
     const isToolAllowed = attended ? undefined : runToolFilter(opts.runTools);
     return new IdentityToolRouter({
       identityId,
@@ -4090,46 +4054,6 @@ export class Runtime {
   /** Get the resolved feature flags (needed by server.ts for HTTP gate in task 007). */
   getFeatures(): ResolvedFeatures {
     return this._features;
-  }
-
-  /**
-   * Build the engine-config `toolPromotion` factory for a single agent run.
-   * Every `engine.run()` calls this so it gets its OWN promotion controls
-   * installed in the request context for the lifetime of that run. The
-   * save/restore in `registerControls` lets a nested run stack: outer
-   * installs → inner installs (saving the outer) → inner unregister restores
-   * the outer → outer unregister deletes.
-   *
-   * Without that isolation, AsyncLocalStorage propagates the outer run's
-   * `reqCtx.toolPromotion` into the inner frame, so an inner
-   * `nb__manage_tools` call would mutate the outer run's directTools while
-   * its own changes never reached its own modelTools. See the regression
-   * test in test/unit/engine.test.ts.
-   */
-  buildToolPromotionFactory(): NonNullable<EngineConfig["toolPromotion"]> {
-    const features = this._features;
-    return {
-      isToolEligible: (tool) =>
-        isToolEligibleForPromotion(tool, getRequestContext()?.identity?.orgRole, features),
-      registerControls: (controls) => {
-        const ctx = getRequestContext();
-        if (!ctx) {
-          // No request context = no place to install controls. Caller's
-          // unregister becomes a no-op; their nb__manage_tools handler
-          // hits the "no_active_run" path. Acceptable degradation.
-          return () => {};
-        }
-        const prev = ctx.toolPromotion;
-        ctx.toolPromotion = controls;
-        return () => {
-          if (prev === undefined) {
-            delete ctx.toolPromotion;
-          } else {
-            ctx.toolPromotion = prev;
-          }
-        };
-      },
-    };
   }
 
   /**
@@ -4470,28 +4394,12 @@ export class Runtime {
    * skill lived only on the `appContext`-scoped `<app-guide>` path and was
    * invisible to cross-server chats.
    *
-   * `excludeSkill` drops a single skill the caller has already composed through
-   * another channel — the entered app's primary, which rides `<app-guide>`.
-   *
-   * It is keyed by the PAIR `(serverName, uri)`, and both halves are load-
-   * bearing. The uri alone is not unique: a `skill://<path>/SKILL.md` carries
-   * no publisher, deliberately (guessing `skill://<serverName>/usage` is what
-   * missed every reverse-DNS fleet connector), so two servers publishing the
-   * same path would collide and entering one would silently drop the other's
-   * skill. The server alone is not enough either: a server publishes 0..N
-   * skills and only ONE reaches `<app-guide>`, so excluding the source would
-   * take the other N-1 with it. Passing them together is what makes the pair
-   * impossible to disagree with itself.
-   *
    * Discovery reuses `discoverServerSkills`'s 5-minute cache, so this stays
    * cheap on warm requests — including for the entered app's own source, whose
    * cache entry `resolveFocusedApp` just warmed. Per-source errors are
    * swallowed (no skill resource is the normal not-published case).
    */
-  private async loadConnectorSkills(
-    wsId: string,
-    options: { excludeSkill?: { serverName: string; uri: string } } = {},
-  ): Promise<Skill[]> {
+  private async loadConnectorSkills(wsId: string): Promise<Skill[]> {
     const registry = this._workspaceRegistries.get(wsId);
     if (!registry) return [];
 
@@ -4538,19 +4446,7 @@ export class Runtime {
     const synthesized = await Promise.all(
       candidates.map(async (name) => {
         try {
-          const discovered = await this.discoverServerSkills(wsId, name);
-          // Drop ONLY the one skill already composed elsewhere this turn (the
-          // entered app's primary, carried by `<app-guide>`) — never its whole
-          // server, and never a same-pathed skill on a DIFFERENT server. Dedup
-          // is a property of a skill, and a skill is `(publisher, path)`:
-          // excluding the source assumed one skill per server, and excluding
-          // the bare uri assumes one publisher per path. Both assumptions drop
-          // an `always` skill from a turn that needs it.
-          const exclude = options.excludeSkill;
-          const skills =
-            exclude && name === exclude.serverName
-              ? discovered.filter((s) => s.uri !== exclude.uri)
-              : discovered;
+          const skills = await this.discoverServerSkills(wsId, name);
           return skills.map((s) =>
             synthesizeConnectorSkill({
               serverName: name,
@@ -7028,7 +6924,7 @@ export class Runtime {
    * guidance materialized into the FOCUSED workspace's `connector-skills/`
    * store (a sibling of `skills/`). Returned as the engine's lightweight
    * candidate shape and handed to `engine.run` via
-   * `EngineConfig.connectorSkillCandidates`, where the surface-once hook
+   * `RunConfig.connectorSkillCandidates`, where the surface-once hook
    * matches them by tool-affinity. They are deliberately NOT merged into
    * `loadConversationSkills` — that pool composes into the system prompt /
    * Layer-3, and connector overlays must only ever ride the conversation
@@ -7081,11 +6977,6 @@ export class Runtime {
    * body lookup, resolving through the same workspace-walled loaders the
    * request path composes with — a skill in another workspace can neither
    * appear nor be activated here.
-   *
-   * No `excludeSkill` exclusion: the tool validates against the ACTIVATABLE
-   * union, which is a superset of any one turn's rendered catalog (an entered
-   * app's primary skill is omitted from that turn's catalog because its body
-   * already rides `<app-guide>`, but activating it by name is harmless).
    */
   async listActivatableSkills(wsId: string, userId: string | null): Promise<ActivatableSkill[]> {
     const fsCapability = partitionSkillsByRole(
@@ -7204,7 +7095,7 @@ export class Runtime {
    * toolset.
    *
    * That split is what makes a server-published skill reachable by the phrase
-   * matcher, which runs before `surfaceTools`. Discovery needs only the
+   * matcher, which runs before the run's tools are chosen. Discovery needs only the
    * workspace registry, so it runs ahead of the matcher, and the rest of the
    * turn reuses the same partition instead of re-walking the registry.
    *
@@ -7213,9 +7104,8 @@ export class Runtime {
    */
   private async discoverConnectorSkillsByRole(
     wsId: string,
-    options: { excludeSkill?: { serverName: string; uri: string } } = {},
   ): Promise<{ context: Skill[]; capability: Skill[] }> {
-    return partitionSkillsByRole(await this.loadConnectorSkills(wsId, options));
+    return partitionSkillsByRole(await this.loadConnectorSkills(wsId));
   }
 
   /**
@@ -7848,7 +7738,7 @@ function initWorkDir(config: RuntimeConfig): void {
 
 // Build the boot-time event sink: operator-supplied sinks plus the daily
 // workspace log. Conversation event persistence is NOT wired here — conversations
-// are workspace-owned, so each chat/task turn routes its engine events through its
+// are workspace-owned, so each chat/task turn routes its run events through its
 // own per-call workspace store (see `_chatInner`). There is no flat top-level
 // conversation store.
 function buildEventSink(config: Pick<RuntimeConfig, "workDir" | "events" | "logging">): EventSink {
@@ -8009,37 +7899,18 @@ function buildRunContext(
   };
 }
 
-/**
- * The context a run's tools are called in: the run's, the skills its prompt
- * carries, and, on a runtime that does not promote, that it reaches unlisted
- * tools through the call tool.
- */
-function runRequestContext(
-  reqCtx: RequestContext,
-  composedSkills: string[],
-  agentRuntime: AgentRuntime,
-): RequestContext {
-  return {
-    ...reqCtx,
-    composedSkills,
-    ...(agentRuntime.capabilities.promotesTools ? {} : { callsUnlistedTools: true as const }),
-  };
+/** The context a run's tools are called in: the run's, and the skills its prompt carries. */
+function runRequestContext(reqCtx: RequestContext, composedSkills: string[]): RequestContext {
+  return { ...reqCtx, composedSkills };
 }
 
 /**
- * The context the runtime itself executes in: the run's, plus the runtime's id
- * when its agent reports its own usage (`RuntimeCapabilities.usage`).
- *
- * Only usage the agent reports is recorded in here: its loop calls and its
- * folds' summaries. The calls NimbleBrain makes on the run's behalf (the fold
- * between turns, the conversation's title) run in the run's context
- * ({@link buildRunContext}) and are measured, so their ledger lines name no
- * agent runtime.
+ * The context the runtime itself executes in: the run's, plus the runtime's id,
+ * since its agent reports its own usage. The ledger lines of that usage (its
+ * loop calls and its folds' summaries) name the runtime.
  */
 function agentExecutionContext(reqCtx: RequestContext, agentRuntime: AgentRuntime): RequestContext {
-  return agentRuntime.capabilities.usage === "reported"
-    ? { ...reqCtx, agentRuntime: agentRuntime.id }
-    : reqCtx;
+  return { ...reqCtx, agentRuntime: agentRuntime.id };
 }
 
 /**
@@ -8220,7 +8091,7 @@ function createPartialRunAccumulator(): {
   const toolCalls: RunHandle["toolCalls"] = [];
   const tally = createToolUsageTally();
   const sink: EventSink = {
-    emit(event: EngineEvent): void {
+    emit(event: RunEvent): void {
       if (event.type === "llm.done") {
         const { data } = event;
         if (data.transcriptOnly) return;
@@ -8586,13 +8457,11 @@ function candidatesWithoutSuppressed<T extends { name: string }>(
   return suppressed.size > 0 ? candidates.filter((c) => !suppressed.has(c.name)) : candidates;
 }
 
-/** Compose the present-only `surfaceTools` options (focused server + request-allowed tools). */
 /**
- * A run's tool list and what its prompt says about the rest. A runtime that
- * promotes gets the surfaced set, with the conversation's carried tools. One
- * that does not gets the call tool's list, which neither the match, the focus
- * nor the conversation changes; the tools they point to are named in the
- * per-turn head instead. Exported for tests.
+ * A run's tool list and what its prompt says about the rest: the call tool's
+ * list, which neither the match, the focus nor the conversation changes; the
+ * tools they point to are named in the per-turn head instead. Exported for
+ * tests.
  */
 export function runToolSurface(
   allTools: ToolSchema[],
@@ -8600,24 +8469,17 @@ export function runToolSurface(
   opts: {
     focusedServerName: string | undefined;
     requestAllowedTools: string[] | undefined;
-    carriedTools: readonly string[];
     /** The conversation holds an attachment: `files__read` stays within reach. */
     hasFiles: boolean;
-    promotesTools: boolean;
   },
-): { tools: ToolSchema[]; hasProxiedTools: boolean; callTool?: CallToolInfo } {
-  const surfaceOptions = buildSurfaceOptions(opts.focusedServerName, opts.requestAllowedTools);
+): { tools: ToolSchema[]; callTool: CallToolInfo } {
+  const tools = callToolSurface(
+    allTools,
+    opts.requestAllowedTools ? { requestAllowedTools: opts.requestAllowedTools } : {},
+  );
   const fileReads = opts.hasFiles ? [FILES_READ] : [];
-  if (!opts.promotesTools) {
-    const tools = callToolSurface(allTools, surfaceOptions);
-    const suggested = suggestedTools(allTools, skill, opts.focusedServerName, tools, fileReads);
-    return { tools, hasProxiedTools: false, callTool: { suggested } };
-  }
-  const { direct, proxied } = surfaceTools(allTools, skill, {
-    ...surfaceOptions,
-    carriedTools: [...opts.carriedTools, ...fileReads],
-  });
-  return { tools: direct, hasProxiedTools: proxied.length > 0 };
+  const suggested = suggestedTools(allTools, skill, opts.focusedServerName, tools, fileReads);
+  return { tools, callTool: { suggested } };
 }
 
 /** Which skill `<app-guide>` carries: its server and its URI. */
@@ -8629,8 +8491,7 @@ function guideSkillRef(
 }
 
 /**
- * The open app's guide skill, when the connector pool still holds it (a run
- * that uses the call tool excludes nothing from the pool). An always-on guide is
+ * The open app's guide skill, when the connector pool holds it. An always-on guide is
  * in the system prompt already, so the app's section points there. A guide
  * loaded on demand rides `<app-guide>` this turn, so it is returned to be kept
  * from every other channel.
@@ -8649,16 +8510,6 @@ function focusedGuide(
     return { focusedApp: { ...rest, guideInSystemPrompt: true }, guideSkill: undefined };
   }
   return { focusedApp, guideSkill: pool.capability.find(isGuide) };
-}
-
-function buildSurfaceOptions(
-  focusedServerName: string | undefined,
-  requestAllowedTools: string[] | undefined,
-): { focusedServerName?: string; requestAllowedTools?: string[] } {
-  return {
-    ...(focusedServerName ? { focusedServerName } : {}),
-    ...(requestAllowedTools ? { requestAllowedTools } : {}),
-  };
 }
 
 /**

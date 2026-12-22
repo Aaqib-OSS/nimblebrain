@@ -361,7 +361,7 @@ export interface ChatRequest {
   identity?: UserIdentity;
   /**
    * Cancellation signal forwarded to the engine and threaded down to every
-   * tool call via `EngineConfig.signal`. When aborted, the agent loop stops
+   * tool call via `RunConfig.signal`. When aborted, the agent loop stops
    * before its next iteration; in-flight task-augmented MCP tools receive
    * `tasks/cancel`; inline tool calls abort their RPC.
    *
@@ -509,7 +509,7 @@ export interface TaskRequest {
   /**
    * Input tokens the whole run may spend, summed over every model call. Before
    * each call the run ends with stopReason `max_input_tokens` if that call's
-   * projected input would pass it (see `EngineConfig.maxRunInputTokens`).
+   * projected input would pass it (see `RunConfig.maxRunInputTokens`).
    * Absent = no cap.
    */
   maxRunInputTokens?: number;
@@ -621,7 +621,7 @@ export interface TaskResult {
   stopReason: string;
   /**
    * The last model call's unified finish reason and provider-native stop
-   * reason. See `EngineResult.finishReason` / `finishReasonRaw`. Together they
+   * reason. See `RunResult.finishReason` / `finishReasonRaw`. Together they
    * let the caller explain a `stopReason` of "other", which several distinct
    * provider outcomes share.
    */
@@ -635,7 +635,7 @@ export interface TaskResult {
   spendAccountId?: string;
   /** See `RunHandle.spendStop`. */
   spendStop?: "exhausted" | "reserved";
-  /** See `EngineResult.wrapUpLimit`. */
+  /** See `RunResult.wrapUpLimit`. */
   wrapUpLimit?: WrapUpLimit;
   usage: TurnUsage;
   /** The run's cost in USD; see `ChatResult.costUsd`. */
@@ -646,7 +646,7 @@ export interface TaskResult {
   toolUsage?: RunToolUsage[];
   /**
    * Every skill the run was given, or that missed it, in order: the ones it
-   * declared, the ones delivered before a held call or after a promotion, and
+   * declared, the ones delivered with a held call or after one that ran, and
    * the ones it loaded from the catalog. A task run has no conversation log, so
    * this is where its skill loads are read back.
    */

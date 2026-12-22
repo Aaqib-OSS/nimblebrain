@@ -32,8 +32,9 @@ import {
   MODEL_GATEWAY_BUDGET_ACCOUNT,
 } from "../../model/gateway-refusal.ts";
 import { ModelAuthError, ModelProviderNotConfiguredError } from "../../model/model-auth.ts";
+import { ModelCallError } from "../../model/model-call-error.ts";
 import { log } from "../../observability/log.ts";
-import type { EngineResult } from "../../run/types.ts";
+import type { RunResult } from "../../run/types.ts";
 import { AGENT_BUSY_MESSAGE, AgentRuntimeError } from "../agent-runtime-error.ts";
 import { collectToolCallIds, openToolProjection, type ToolProjection } from "../tool-projection.ts";
 import type { AgentRuntime, ResolvedRun, RunIO, RuntimeDescription } from "../types.ts";
@@ -90,13 +91,7 @@ export function createAcpRuntime(
     id,
     ...(driver.title ? { title: driver.title } : {}),
     probe: () => probeOverAcp(id, driver, connection),
-    // An agent with its own loop counts its own model calls, and is served its
-    // tools by the projection, whatever its driver.
-    capabilities: {
-      ...driver.capabilities,
-      usage: "reported",
-      promotesTools: false,
-    },
+    capabilities: { ...driver.capabilities },
     execute: (run, io) => executeOverAcp(id, driver, connection, opts, run, io),
   };
 }
@@ -108,7 +103,7 @@ async function executeOverAcp(
   opts: AcpRuntimeOptions,
   run: ResolvedRun,
   io: RunIO,
-): Promise<EngineResult> {
+): Promise<RunResult> {
   const signal = run.config.signal;
   const recorder = createAcpRunRecorder(run, io, driver.capabilities?.ownModel);
   recorder.start();
@@ -116,6 +111,9 @@ async function executeOverAcp(
   const cleanup: (() => Promise<void>)[] = [];
   // Whether the worker lost the connection, once one is open.
   const link: ConnectionLink = { lost: () => false };
+  // The model call that failed the turn, as the agent reported it in its
+  // `session/prompt` error, read before anything wraps that error.
+  let modelFailed: AcpModelFailure | undefined;
   try {
     signal?.throwIfAborted();
     const turn = await openSession(
@@ -151,9 +149,16 @@ async function executeOverAcp(
         prompt: turnPrompt(driver, run, turn.delivered),
       })
       .catch((err: unknown) => {
+        if (!signal?.aborted) modelFailed = driver.modelFailure?.(err);
         const spent = signal?.aborted ? undefined : budgetRefusal(driver, turn.viaGateway, err);
-        if (!spent)
-          throw (!signal?.aborted && keyRefusal(driver, run, turn.viaInstallation, err)) || err;
+        if (!spent) {
+          if (signal?.aborted) throw err;
+          throw (
+            keyRefusal(driver, run, turn.viaInstallation, err) ||
+            plainModelFailure(run, modelFailed, err) ||
+            err
+          );
+        }
         log.warn(
           "[execution] the model gateway refused the agent's call: the run's budget is spent",
           {
@@ -173,9 +178,12 @@ async function executeOverAcp(
       recorder.cancelled(response, outcomeOf(driver, response));
       throw signal?.reason ?? new DOMException("The agent cancelled the turn", "AbortError");
     }
-    return recorder.finish(response, outcomeOf(driver, response), turn.projection.calls());
+    return grantStop(
+      recorder.finish(response, outcomeOf(driver, response), turn.projection.calls()),
+      turn.viaGateway,
+    );
   } catch (err) {
-    throw runFailure(run, driver, recorder, link, err);
+    throw runFailure(run, driver, recorder, link, err, modelFailed);
   } finally {
     for (const step of cleanup.reverse()) {
       await step().catch((err) =>
@@ -193,6 +201,8 @@ interface ConnectionLink {
 /**
  * Record a run that threw, and return what it fails with. A run its own signal
  * ended (a cancel, its deadline) is cancelled, and is never a lost connection.
+ * A turn the agent reports a model call failed (`modelFailed`) records that
+ * call's failure.
  */
 function runFailure(
   run: ResolvedRun,
@@ -200,6 +210,7 @@ function runFailure(
   recorder: AcpRunRecorder,
   link: ConnectionLink,
   caught: unknown,
+  modelFailed?: AcpModelFailure,
 ): unknown {
   const signal = run.config.signal;
   const err = signal?.aborted
@@ -209,8 +220,9 @@ function runFailure(
       : (agentFailureOf(driver, caught) ?? caught);
   if (!recorder.ended()) {
     // A turn that failed as it was cancelled still reports the calls it made.
-    if (signal?.aborted) recorder.cancelled(undefined, driver.modelFailure?.(err)?.outcome);
-    else recorder.failed(err);
+    if (signal?.aborted) {
+      recorder.cancelled(undefined, (modelFailed ?? driver.modelFailure?.(err))?.outcome);
+    } else recorder.failed(err, modelFailed);
   }
   return signal?.aborted ? (signal.reason ?? err) : err;
 }
@@ -240,6 +252,21 @@ function turnPrompt(
   return (
     driver.prompt?.(run) ?? (delivered.systemPrompt ? historyPrompt(run) : transcriptPrompt(run))
   );
+}
+
+/**
+ * A turn the agent ended itself with `spend_limit` naming no account, told as
+ * the gateway's refusal (`MODEL_GATEWAY_BUDGET_ACCOUNT`): an agent told the
+ * run's grant as its token budget (`ResolvedRun.tokenBudget`) stops short of it, before the
+ * gateway would refuse its next call, so the door attributes either stop to
+ * what set the grant alike. Only when the run's model access went to the
+ * gateway, the one holder of a grant.
+ */
+function grantStop(result: RunResult, viaGateway: boolean): RunResult {
+  if (!viaGateway || result.stopReason !== "spend_limit" || result.spendAccountId !== undefined) {
+    return result;
+  }
+  return { ...result, spendAccountId: MODEL_GATEWAY_BUDGET_ACCOUNT };
 }
 
 /**
@@ -274,9 +301,30 @@ function keyRefusal(
 ): ModelAuthError | undefined {
   if (!viaInstallation) return undefined;
   const failure = driver.modelFailure?.(err);
-  const provider = getProviderFromModel(run.config.model);
-  if (!failure || !isKeyRefusal(provider, failure)) return undefined;
-  return new ModelAuthError(provider, { cause: err });
+  if (!failure || !isKeyRefusal(failure)) return undefined;
+  return new ModelAuthError(getProviderFromModel(run.config.model), { cause: err });
+}
+
+/**
+ * The agent's report of a failed model call as `ModelCallError`, whose message
+ * the chat shows: a sentence chosen by the call's status, never the provider's
+ * body. The body is logged here, so an operator still reads what the provider
+ * said. `undefined` when the agent reported no model call.
+ */
+function plainModelFailure(
+  run: ResolvedRun,
+  failure: AcpModelFailure | undefined,
+  err: unknown,
+): ModelCallError | undefined {
+  if (!failure) return undefined;
+  log.warn("[execution] the agent's model call failed", {
+    runId: run.runId,
+    model: run.config.model,
+    status: failure.status,
+    ...(failure.kind !== undefined ? { kind: failure.kind } : {}),
+    ...(failure.reason !== undefined ? { reason: failure.reason } : {}),
+  });
+  return new ModelCallError(failure.status, { cause: err });
 }
 
 /**
@@ -295,16 +343,12 @@ function assertProviderRouted(
 }
 
 /**
- * Whether a provider refused a call for its key: 401, or Gemini's 400 whose
- * reason is `API_KEY_INVALID` (Gemini answers a key it does not accept that way).
+ * Whether the provider refused the call's key, as the agent classified it: the
+ * agent knows each provider's answer (a 401, Gemini's or xAI's 400), so the
+ * runtime reads its `kind` and no status or reason.
  */
-function isKeyRefusal(provider: string, failure: AcpModelFailure): boolean {
-  if (failure.status === 401) return true;
-  return (
-    provider === "google" &&
-    failure.status === 400 &&
-    /API_KEY_INVALID|API key not valid/.test(failure.reason ?? "")
-  );
+function isKeyRefusal(failure: AcpModelFailure): boolean {
+  return failure.kind === "auth";
 }
 
 /** What the driver read from its agent's response, or nothing for a driver that reads none. */
@@ -346,9 +390,7 @@ async function openSession(
     runId: run.runId,
     router: io.tools,
     tools: run.tools,
-    ...(run.config.toolPromotion
-      ? { isToolEligible: run.config.toolPromotion.isToolEligible }
-      : {}),
+    ...(run.config.isToolEligible ? { isToolEligible: run.config.isToolEligible } : {}),
     schemaReads: run.config.schemaReads ?? [],
     historyCallIds: collectToolCallIds(run.messages),
     events: recorder.events,

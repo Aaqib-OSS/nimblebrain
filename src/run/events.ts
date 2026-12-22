@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
-// Engine event payloads — one named schema per event type.
+// Run event payloads — one named schema per event type.
 //
-// `EngineEventPayloads` at the bottom maps every event type to its payload, and
-// `EngineEvent` (`src/run/types.ts`) is derived from it: an emit whose `data`
+// `RunEventPayloads` at the bottom maps every event type to its payload, and
+// `RunEvent` (`src/run/types.ts`) is derived from it: an emit whose `data`
 // does not match its `type`'s schema fails the build, and a consumer that
 // narrows on `event.type` reads a typed payload. A type means one shape; an
 // event that reports something different is a different type.
@@ -11,7 +11,7 @@
 // declarative contract an event consumer outside the process can be given.
 // Fields whose type is owned elsewhere (an AI SDK content block, a `ToolResult`)
 // are `opaque<T>()`: the static type is exact, the JSON Schema says only what
-// the field is. Nothing validates events at runtime; the engine emits from code
+// the field is. Nothing validates events at runtime; the run emits from code
 // we own, and the bug class is a wrong shape, which the compiler catches.
 // ---------------------------------------------------------------------------
 
@@ -89,7 +89,7 @@ export type SkillsLoadedEntry = Static<typeof SkillsLoadedEntry>;
 export const SkillsLoadedPayload = Type.Object({
   skills: Type.Array(SkillsLoadedEntry),
   totalTokens: Type.Number(),
-  /** Engine-attached run id for debug/correlation. Set by engine.run(). */
+  /** The run id, attached for debug/correlation. */
   runId: Type.Optional(Type.String()),
 });
 export type SkillsLoadedPayload = Static<typeof SkillsLoadedPayload>;
@@ -114,7 +114,7 @@ export const ContextAssembledPayload = Type.Object({
   totalTokens: Type.Number(),
   modelMaxContext: Type.Optional(Type.Number()),
   headroomTokens: Type.Optional(Type.Number()),
-  /** Engine-attached run id for debug/correlation. */
+  /** The run id, attached for debug/correlation. */
   runId: Type.Optional(Type.String()),
 });
 export type ContextAssembledPayload = Static<typeof ContextAssembledPayload>;
@@ -138,12 +138,6 @@ export const ServerNotificationPayload = Type.Union([
   Type.Object({ ...ServerNotificationFields, userId: Type.String() }),
 ]);
 export type ServerNotificationPayload = Static<typeof ServerNotificationPayload>;
-
-export const ToolPromotionChangedPayload = Type.Object({
-  runId: Type.String(),
-  toolName: Type.String(),
-});
-export type ToolPromotionChangedPayload = Static<typeof ToolPromotionChangedPayload>;
 
 const SkillEventCommonFields = {
   id: Type.String({ description: "Filesystem path of the skill." }),
@@ -170,7 +164,7 @@ export type SkillDeletedPayload = Static<typeof SkillDeletedPayload>;
  * containment at that point.
  */
 export const ConnectorSkillInjectedPayload = Type.Object({
-  /** Engine-attached run id for debug/correlation. */
+  /** The run id, attached for debug/correlation. */
   runId: Type.String(),
   /** The connector tool call that triggered the surfacing (e.g. `gmail__send`). */
   toolName: Type.String(),
@@ -182,7 +176,7 @@ export const ConnectorSkillInjectedPayload = Type.Object({
   scope: Type.String(),
   /**
    * The call held until this body arrived. Absent when the body followed a
-   * call that ran, or a promotion.
+   * call that ran.
    */
   heldToolCallId: Type.Optional(Type.String()),
 });
@@ -300,7 +294,7 @@ export const ChatStartPayload = Type.Object({
 });
 export type ChatStartPayload = Static<typeof ChatStartPayload>;
 
-/** The engine is starting a run: its configuration and the prompt it assembled. */
+/** A run is starting: its configuration and the prompt it assembled. */
 export const RunStartPayload = Type.Object({
   runId: Type.String(),
   model: Type.String(),
@@ -367,21 +361,6 @@ export const TextDeltaPayload = Type.Object({
   text: Type.String(),
 });
 export type TextDeltaPayload = Static<typeof TextDeltaPayload>;
-
-/** The model began streaming a tool call's arguments. */
-export const ToolPreparingPayload = Type.Object({
-  runId: Type.String(),
-  id: Type.String({ description: "The tool call id." }),
-  name: Type.String(),
-});
-export type ToolPreparingPayload = Static<typeof ToolPreparingPayload>;
-
-/** The model finished streaming a tool call's arguments. */
-export const ToolPreparingDonePayload = Type.Object({
-  runId: Type.String(),
-  id: Type.String({ description: "The tool call id." }),
-});
-export type ToolPreparingDonePayload = Static<typeof ToolPreparingDonePayload>;
 
 // ── Tool calls ──────────────────────────────────────────────────────────────
 
@@ -484,8 +463,6 @@ export const LlmDonePayload = Type.Object({
     description:
       "The call's wall time; 0 when the runtime did not time it (an external agent's call, which ACP reports no timing for).",
   }),
-  ttftMs: maybe(Type.Number({ description: "Time to first token; absent with no output part." })),
-  estimatedInputTokens: Type.Number(),
   finishReason: opaque<FinishReason>("AI SDK unified finish reason."),
   finishReasonRaw: Type.Optional(Type.String({ description: "The provider's own stop reason." })),
   transcriptOnly: Type.Optional(
@@ -503,15 +480,6 @@ export const LlmErrorPayload = Type.Object({
   model: Type.String(),
 });
 export type LlmErrorPayload = Static<typeof LlmErrorPayload>;
-
-/** A call was rejected for exceeding the context window; history is re-windowed and retried. */
-export const ContextOverflowRecoveryPayload = Type.Object({
-  runId: Type.String(),
-  attempt: Type.Number(),
-  previousMessageCount: Type.Number(),
-  errorMessage: Type.String(),
-});
-export type ContextOverflowRecoveryPayload = Static<typeof ContextOverflowRecoveryPayload>;
 
 // ── Skills in a run ─────────────────────────────────────────────────────────
 
@@ -762,11 +730,11 @@ export type CredentialStoreReconciledPayload = Static<typeof CredentialStoreReco
 // ── The event catalog ───────────────────────────────────────────────────────
 
 /**
- * Every engine event type and its payload. `EngineEventType` and `EngineEvent`
+ * Every run event type and its payload. `RunEventType` and `RunEvent`
  * (`src/run/types.ts`) are derived from this map, so adding an event is one
  * entry here.
  */
-export interface EngineEventPayloads {
+export interface RunEventPayloads {
   "chat.start": ChatStartPayload;
   "run.start": RunStartPayload;
   "run.done": RunDonePayload;
@@ -774,18 +742,14 @@ export interface EngineEventPayloads {
   "execution.bound": ExecutionBoundPayload;
   "text.delta": TextDeltaPayload;
   "reasoning.delta": TextDeltaPayload;
-  "tool.preparing": ToolPreparingPayload;
-  "tool.preparing.done": ToolPreparingDonePayload;
   "tool.start": ToolStartPayload;
   "tool.done": ToolDonePayload;
   "tool.progress": ToolProgressPayload;
   "tool.task_status": ToolTaskStatusPayload;
-  "tool.promoted": ToolPromotionChangedPayload;
-  "tool.released": ToolPromotionChangedPayload;
   "llm.done": LlmDonePayload;
   /**
    * A provider LLM call failed terminally — the call threw and the in-call
-   * retry was exhausted (or a context overflow could not be recovered).
+   * retry was exhausted.
    * NOT emitted for user-initiated cancellations (abort). Payload: { runId,
    * model }. Observe-only signal for the LLM error-rate metric; the error
    * itself still propagates and ends the run as `run.error`.
@@ -816,12 +780,6 @@ export interface EngineEventPayloads {
   "skill.not_delivered": SkillNotDeliveredPayload;
   "skill.suppression": SkillSuppressionPayload;
   "context.assembled": ContextAssembledPayload & { runId: string };
-  /**
-   * Emitted when a model call is rejected for exceeding the context window
-   * and the engine re-windows history with a tighter budget before retrying.
-   * Payload: { runId, attempt, previousMessageCount, errorMessage }.
-   */
-  "context.overflow_recovery": ContextOverflowRecoveryPayload;
   "connector.installed": ConnectorInstalledPayload;
   "connector.uninstalled": ConnectorUninstalledPayload;
   /**

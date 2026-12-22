@@ -56,10 +56,10 @@ import {
 import type { SchemaRead } from "../run/events.ts";
 import {
   type ConnectorSkillCandidate,
-  type EngineHooks,
   type EventSink,
   isAgentCallable,
   MODEL_MESSAGE_ID_META_KEY,
+  type RunHooks,
   SKILL_ACTIVATED_META_KEY,
   SKILL_SUPPRESSION_META_KEY,
   TOOL_CALL_ID_META_KEY,
@@ -88,13 +88,6 @@ import {
   enforceMaxToolResultSize,
   errorReasonField,
 } from "./tool-call.ts";
-
-/**
- * Tools an agent's loop cannot use, because they act on a promoting runtime's
- * own state: promotion edits its active tool set, which an agent reached over
- * a protocol does not have.
- */
-const ENGINE_STATE_TOOLS = new Set(["nb__manage_tools"]);
 
 /** Told of every call, in order, so a runtime can place it in the run's record. */
 export interface ToolProjectionObserver {
@@ -131,11 +124,11 @@ export interface ToolProjectionOptions {
    * privilege gate among them. Applied to every call as the engine applies
    * them, so a gate the door installed holds for an external agent too.
    */
-  hooks?: Pick<EngineHooks, "beforeToolCall" | "afterToolCall">;
+  hooks?: Pick<RunHooks, "beforeToolCall" | "afterToolCall">;
   /**
-   * The run's tool-bound skills (`EngineConfig.connectorSkillCandidates`) and
+   * The run's tool-bound skills (`RunConfig.connectorSkillCandidates`) and
    * those the conversation already delivered
-   * (`EngineConfig.alreadyInjectedConnectorSkills`).
+   * (`RunConfig.alreadyInjectedConnectorSkills`).
    */
   skills?: { candidates: ConnectorSkillCandidate[]; delivered: string[] };
   observer?: ToolProjectionObserver;
@@ -190,7 +183,7 @@ export async function openToolProjection(opts: ToolProjectionOptions): Promise<T
     delivered: opts.skills?.delivered ?? [],
     events: opts.events,
   });
-  const served = opts.tools.filter((t) => isAgentCallable(t) && !ENGINE_STATE_TOOLS.has(t.name));
+  const served = opts.tools.filter(isAgentCallable);
   const catalog = await openCatalog(opts, served);
   const run: ProjectedRun = {
     opts,
@@ -331,10 +324,7 @@ async function openCatalog(
 
   const read = async () => {
     const all = await opts.router.availableTools();
-    const reachable = all.filter(
-      (t) =>
-        isAgentCallable(t) && !ENGINE_STATE_TOOLS.has(t.name) && (opts.isToolEligible?.(t) ?? true),
-    );
+    const reachable = all.filter((t) => isAgentCallable(t) && (opts.isToolEligible?.(t) ?? true));
     byName = new Map([...reachable.map((t) => [t.name, t] as const), ...servedByName]);
   };
   const refresh = () => {

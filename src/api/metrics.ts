@@ -60,7 +60,7 @@ export const httpRequestDurationSeconds = new Histogram({
 });
 
 // ---------------------------------------------------------------------------
-// Domain metrics — LLM tokens, calls, tool execution, and tool promotion.
+// Domain metrics — LLM tokens, calls, and tool execution.
 //
 // All labels are bounded: `direction` (input/output), `kind` (fresh/cache_read/
 // cache_write/text), `ttl` (none/1h/5m — the cache-write TTL tier; `none` for
@@ -90,45 +90,6 @@ export const llmTokensTotal = new Counter({
   name: "nb_llm_tokens_total",
   help: "LLM tokens processed, by direction, cache kind, cache-write TTL tier, call source, origin, and model.",
   labelNames: ["direction", "kind", "ttl", "source", "origin", "model"] as const,
-  registers: [metricsRegistry],
-});
-
-/**
- * The engine's PRE-FLIGHT estimate of input tokens, counted the same way and
- * over the same calls as `nb_llm_tokens_total{direction="input"}` — so the two
- * divide into the estimator's error:
- *
- *   sum(rate(nb_llm_tokens_total{direction="input",source="main"}[1h]))
- *     / sum(rate(nb_llm_input_tokens_estimated_total{source="main"}[1h]))
- *
- * A ratio of 1.0 means the estimate matches what the provider billed. Above
- * 1.0 the engine is under-counting, which matters because an estimate of this
- * kind — not the provider's count — is what `windowMessages` compares the
- * message budget against. An under-count is therefore a prompt larger than
- * `maxInputTokens` was meant to permit, with nothing in the system aware of it.
- *
- * The two are counted over different spans, and comparing them directly is a
- * mistake: this counter covers the WHOLE prompt (system + tools + messages),
- * because that is what `usage.inputTokens` bills and therefore the only basis
- * on which the ratio above is meaningful. `resolveMessageBudget` yields tokens
- * available for MESSAGE HISTORY alone, and that is what `windowMessages`
- * enforces. Subtract the system+tools prefix before reading this figure
- * against a configured `maxInputTokens`.
- *
- * A counter rather than a per-call ratio histogram: ratios do not aggregate
- * (averaging per-call ratios weights a 2k-token call like a 500k one), whereas
- * summing both sides and dividing is token-weighted and correct over any
- * window.
- *
- * Labels mirror the latency histograms (`source`, `origin`, `model`) rather
- * than the token counter's full set — `direction`/`kind`/`ttl` describe how the
- * provider billed a prompt, which a pre-flight estimate has no view of. Sum
- * those away on the numerator before dividing.
- */
-export const llmInputTokensEstimatedTotal = new Counter({
-  name: "nb_llm_input_tokens_estimated_total",
-  help: "Engine pre-flight estimate of LLM input tokens, by call source, origin, and model. Divide the actual input-token counter by this to get estimator drift.",
-  labelNames: ["source", "origin", "model"] as const,
   registers: [metricsRegistry],
 });
 
@@ -174,34 +135,10 @@ export const llmRequestDurationSeconds = new Histogram({
 });
 
 /**
- * LLM time-to-first-token in seconds — from stream start (pre-`doStream`) to the
- * first output part. Isolates the connect + provider-queue + prefill slice that
- * `nb_llm_request_duration_seconds` buries under decode: a long reasoning answer
- * makes the round-trip histogram fire even when prefill is a fast cache hit, so
- * TTFT is the discriminator between the actionable pathology (a large context
- * re-prefilled cold — prefix cache thrash) and expected decode (nothing to fix).
- *
- * Buckets top out at 60s: a TTFT past that is already pathological — the whole
- * point is that healthy prefill, even on a very large cached context, is single-
- * digit seconds. Same completed-calls SLI as the round-trip histogram (only
- * `llm.done` is sampled; terminal failures bump `nb_llm_errors_total`).
- *
- * A call that emits no output part (empty completion, or a provider that streams
- * a tool-call with no preceding `tool-input-start`) records no sample — TTFT is
- * undefined there rather than a misleading 0 or full-duration reading.
- */
-export const llmTtftSeconds = new Histogram({
-  name: "nb_llm_ttft_seconds",
-  help: "LLM time-to-first-token in seconds (connect + prefill), by call source, origin, and model.",
-  labelNames: ["source", "model", "origin"] as const,
-  buckets: [0.25, 0.5, 1, 2, 5, 10, 20, 30, 45, 60],
-  registers: [metricsRegistry],
-});
-
-/**
- * LLM calls that failed terminally — the provider call threw and the engine's
- * in-call retry (3 attempts with backoff) was exhausted, or a context overflow
- * could not be recovered. User-initiated cancellations (abort signal) are NOT
+ * LLM calls that failed terminally — the provider call threw and the agent's
+ * in-call retry was exhausted, or a context overflow could not be recovered,
+ * counted from the `llm.error` the run recorder emits for a turn its agent
+ * reports failed on a model call. User-initiated cancellations (abort signal) are NOT
  * counted — they aren't provider failures. Pairs with `nb_llm_calls_total`
  * (which counts successes) to form the error rate `errors / (errors + calls)`
  * the alert thresholds on. No error dimension, to keep cardinality bounded; a
@@ -233,21 +170,6 @@ export const toolUsageReportsTotal = new Counter({
   name: "nb_tool_usage_reports_total",
   help: "Tool usage report entries received, by server and status (final, estimated).",
   labelNames: ["server", "status"] as const,
-  registers: [metricsRegistry],
-});
-
-/**
- * Tools promoted into the active set via nb__manage_tools (the model
- * activating a tool it intends to call), labeled by whether the promoted tool
- * was actually called later in the same run. `used="false"` is the
- * wasted-promotion signal — a cache-prefix re-write for a tool the model never
- * used — so `used="false" / total` is the promoted-but-never-called rate.
- * Counted at run end (not at promote time) so the correlation is known.
- */
-export const toolPromotionsTotal = new Counter({
-  name: "nb_tool_promotions_total",
-  help: "Tools promoted into the active set, by whether the tool was used in the run.",
-  labelNames: ["used"] as const,
   registers: [metricsRegistry],
 });
 
