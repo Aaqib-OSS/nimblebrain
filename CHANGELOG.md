@@ -2,9 +2,21 @@
 
 ## [Unreleased]
 
+## [0.102.1] - 2026-12-22
+
+### Fixed
+
+- REST `tools/call` applies a workspace's tool permission policy (`disallow`) and its connectors' admin-only tools in every workspace, including one loaded when the runtime starts or restored after a delete ([#2558](https://github.com/NimbleBrainInc/nimblebrain/pull/2558)).
+
+## [0.102.0] - 2026-12-22
+
 ### Fixed
 
 - A model call the provider fails shows a plain message in chat (rate limited, overloaded, request too large, provider error, refused) with its own stream error code, instead of the provider's raw body, which goes to the log ([observability](https://docs.nimblebrain.ai/deploy/observability/#model-call-failures)).
+
+### Changed
+
+- A scheduled task run that fails because the model provider is rate-limiting or overloaded is recorded as a transient model error, so it can be retried, instead of a permanent internal failure ([#2540](https://github.com/NimbleBrainInc/nimblebrain/pull/2540)).
 
 ## [0.101.0] - 2026-12-22
 
