@@ -2497,10 +2497,10 @@ export class Runtime {
       onAbort: "partial",
     });
 
-    // The deliverable (output), the activity log (toolCalls), the usage and
+    // The deliverable (the final message), the activity log (toolCalls), the usage and
     // the files it wrote go back to the caller, which reports the run.
     return {
-      output: handle.output,
+      output: handle.finalText,
       runId: handle.runId,
       toolCalls: handle.toolCalls,
       stopReason: handle.stopReason,
@@ -2853,6 +2853,7 @@ export class Runtime {
     // Opened inside runWithRequestContext so the verified identity is in scope;
     // the tool.dispatch spans nest under it.
     let result: RunResult;
+    let stoppedText = "";
     try {
       result = await runWithRequestContext(agentExecutionContext(runCtx, agentRuntime), () =>
         withSpan(
@@ -2899,6 +2900,9 @@ export class Runtime {
                         llmMs,
                       )
                     : recordLlmCall({ source: "compaction", model, usage, llmMs }),
+                stoppedWith: (finalText) => {
+                  stoppedText = finalText;
+                },
               },
             ),
         ),
@@ -2915,6 +2919,7 @@ export class Runtime {
         conversationId,
         context: reqCtx,
         output: "",
+        finalText: stoppedText,
         skillName,
         toolCalls: partial.toolCalls,
         stopReason: "aborted",
@@ -2934,6 +2939,7 @@ export class Runtime {
       conversationId,
       context: reqCtx,
       output: result.output,
+      finalText: result.finalText,
       skillName,
       toolCalls: result.toolCalls,
       ...attributeGrantStop(result, spend),

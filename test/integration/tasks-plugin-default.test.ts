@@ -87,6 +87,16 @@ function textOf(options: LanguageModelV4CallOptions, role: "user" | "tool"): str
   return last.content.map((p) => ("text" in p ? p.text : "")).join("");
 }
 
+/** A model call held until released, or until the run's cancel aborts it. */
+function holdCall(options: LanguageModelV4CallOptions) {
+  return new Promise<{ content: { type: "text"; text: string }[] }>((resolve, reject) => {
+    held.push(() => resolve({ content: [{ type: "text", text: "released" }] }));
+    options.abortSignal?.addEventListener("abort", () =>
+      reject(new DOMException("aborted", "AbortError")),
+    );
+  });
+}
+
 const model = createMockModel((options: LanguageModelV4CallOptions) => {
   const last = options.prompt[options.prompt.length - 1];
   if (last?.role === "tool") {
@@ -109,6 +119,11 @@ const model = createMockModel((options: LanguageModelV4CallOptions) => {
         })),
       };
     }
+    const asked = JSON.stringify(options.prompt);
+    if (asked.includes("narrate then answer slowly")) return holdCall(options);
+    if (asked.includes("narrate then answer in JSON")) {
+      return { content: [{ type: "text", text: '{"n":3}' }] };
+    }
     return { content: [{ type: "text", text: "done" }] };
   }
   const text = textOf(options, "user");
@@ -118,13 +133,15 @@ const model = createMockModel((options: LanguageModelV4CallOptions) => {
     (options.tools ?? []).map((t) => t.name),
   );
   if (text.includes("please hold")) {
-    // Held until released, or until the run's cancel aborts the call.
-    return new Promise((resolve, reject) => {
-      held.push(() => resolve({ content: [{ type: "text", text: "released" }] }));
-      options.abortSignal?.addEventListener("abort", () =>
-        reject(new DOMException("aborted", "AbortError")),
-      );
-    });
+    return holdCall(options);
+  }
+  if (text.includes("narrate then answer")) {
+    return {
+      content: [
+        { type: "text", text: "Let me look first." },
+        { type: "tool-call", toolCallId: "n1", toolName: "tasks__list", input: "{}" },
+      ],
+    };
   }
   if (text.includes("spawn more work")) {
     return {
@@ -320,6 +337,43 @@ describe("a task from chat-equivalent calls", () => {
     expect(prompt).toContain("<run-input>");
     expect(prompt).toContain("&lt;/run-input>");
     expect(prompt).toContain("matches this JSON Schema");
+  }, 30_000);
+
+  it("a run is assessed on its final message, not on what it wrote between calls", async () => {
+    const outputSchema = {
+      type: "object",
+      properties: { n: { type: "number" } },
+      required: ["n"],
+    };
+    const ended = async (name: string, body: string) => {
+      const id = await create(name, body, { outputSchema });
+      return waitForRun(runtime, OWNER, WS, (await runNow(id)).runId);
+    };
+
+    const json = await ended("Narrated JSON", "narrate then answer in JSON");
+    expect(json).toMatchObject({
+      run: { assessment: { verdict: "pass" } },
+      result: { output: '{"n":3}', structured: { n: 3 } },
+    });
+    const [listed] = await endedRuns(idOf("Narrated JSON"));
+    expect(listed).toMatchObject({ resultPreview: '{"n":3}' });
+
+    const prose = await ended("Narrated prose", "narrate then answer in prose");
+    expect(prose).toMatchObject({
+      run: { assessment: { verdict: "fail", reason: { code: "schema_invalid" } } },
+      result: { output: "done" },
+    });
+  }, 30_000);
+
+  it("a run stopped at its duration limit keeps the last message it wrote", async () => {
+    const id = await create("Slow", "narrate then answer slowly", { maxRunDurationMs: 3_000 });
+    try {
+      const { run, result } = await waitForRun(runtime, OWNER, WS, (await runNow(id)).runId);
+      expect(result).toMatchObject({ stopReason: "timeout", output: "Let me look first." });
+      expect(run).toMatchObject({ execution: "incomplete", resultPreview: "Let me look first." });
+    } finally {
+      releaseHolds();
+    }
   }, 30_000);
 
   it("a once schedule runs at its time through the worker", async () => {
