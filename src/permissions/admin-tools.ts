@@ -9,7 +9,7 @@ import type { ToolResult } from "../run/types.ts";
 import { summarizeToolNames } from "../tools/connector-surface.ts";
 import type { Tool } from "../tools/types.ts";
 import { splitInnerToolName } from "../util/tool-name.ts";
-import { canWriteWorkspaceScoped } from "../workspace/authz.ts";
+import { can } from "../workspace/authz.ts";
 import type { Workspace } from "../workspace/types.ts";
 
 /**
@@ -25,9 +25,9 @@ import type { Workspace } from "../workspace/types.ts";
  * from anything the running server sends: a tool `_meta` annotation would
  * silently widen access back the moment a later build dropped it.
  *
- * Workspace admin means what `canWriteWorkspaceScoped` means: a member of the
- * bound workspace whose membership role is `admin`. An org admin who is not
- * that gets no bypass, and no identity is refused.
+ * A declared tool requires the connector's `manage` permission (ADR-0092),
+ * asked through `can`. Of the roles a seat stores, the workspace admin's holds
+ * it. An org admin who is not that gets no bypass, and no identity is refused.
  */
 
 /** Most names admitted. A connector with more admin tools than this is not
@@ -110,22 +110,23 @@ function warnOnce(connector: string, reason: string): void {
 }
 
 /**
- * Whether `identity` may call `toolName` on a connector that declares
+ * Whether `identity` may call `toolName` on `connector`, which declares
  * `adminTools`, in workspace `ws`.
  *
  * Allowed when the tool is not declared (and the declaration is not `all`), or
- * when `canWriteWorkspaceScoped` allows. The one predicate behind both the
- * listing filter and the dispatch refusal, so a member's agent never lists a
- * tool it would be refused.
+ * when the caller holds the connector's `manage` permission. The one predicate
+ * behind both the listing filter and the dispatch refusal, so a member's agent
+ * never lists a tool it would be refused.
  */
 export function isAdminToolAllowed(
   identity: Pick<UserIdentity, "id"> | null | undefined,
   ws: Workspace | null | undefined,
+  connector: string,
   adminTools: AdminToolsDeclaration | undefined,
   toolName: string,
 ): boolean {
   if (!isDeclaredAdminTool(adminTools, toolName)) return true;
-  return canWriteWorkspaceScoped(identity, ws).allowed;
+  return can(identity, ws, { app: connector, permission: "manage" }).allowed;
 }
 
 /** Whether `adminTools` gates `toolName`, whoever is calling. */
@@ -345,13 +346,13 @@ function kernelCalledTools(
  * asked per tool. Listing filters with it and dispatch refuses with it, so the
  * two cannot disagree.
  */
-export interface ConnectorAdmission {
+export interface ToolAdmission {
   /** `serverName` is the connector's source name; `toolName` the bare tool. */
   admits(serverName: string, toolName: string): boolean;
 }
 
 /** The admission of a workspace admin, or of a workspace no connector gates. */
-export const ADMIT_ALL: ConnectorAdmission = { admits: () => true };
+export const ADMIT_ALL: ToolAdmission = { admits: () => true };
 
 /**
  * Drop the workspace tools `admission` refuses from a listing of bare
@@ -360,7 +361,7 @@ export const ADMIT_ALL: ConnectorAdmission = { admits: () => true };
  */
 export function filterAdmittedTools<T extends { name: string }>(
   tools: readonly T[],
-  admission: ConnectorAdmission,
+  admission: ToolAdmission,
 ): T[] {
   if (admission === ADMIT_ALL) return [...tools];
   return tools.filter((t) => {
