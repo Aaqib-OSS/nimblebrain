@@ -26,6 +26,7 @@ import {
 } from "../lib/authored-skills";
 import { type AuthoredSkillScope, skillPath, skillsPath } from "../lib/plugins";
 import { skillLoadsText } from "../lib/skill-display";
+import { ownDescription, skillDisplayName } from "../lib/skill-name";
 import { linkSafety, rehypePlugins } from "../lib/streamdown-config";
 import { parseToolResponse } from "../lib/tool-response";
 import { cn } from "../lib/utils";
@@ -42,8 +43,8 @@ import {
 import type { SkillUpdateArgs } from "./settings/skill-edit-patch";
 
 /**
- * One skill someone wrote, at `/w/:slug/skills/:scope/:name`, opened from
- * Skills. Who may change it follows the server's
+ * One skill someone wrote, at `/w/:slug/plugins/skills/:scope/:name`, opened
+ * from the Skills tab of Plugins. Who may change it follows the server's
  * write rules: a workspace skill needs workspace write, the viewer's own skill
  * is theirs, and an org skill is read here and changed in org settings.
  *
@@ -219,13 +220,13 @@ function SkillDetailView({
       <header className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <h1 className="truncate font-mono text-xl font-semibold tracking-tight">
-              {skill.name}
+            <h1 className="truncate text-xl font-semibold tracking-tight">
+              {skillDisplayName(skill.name)}
             </h1>
             <SkillScopeBadge scope={skill.scope} />
           </div>
-          {skill.description && (
-            <p className="mt-1 text-sm text-muted-foreground">{skill.description}</p>
+          {ownDescription(skill) && (
+            <p className="mt-1 text-sm text-muted-foreground">{ownDescription(skill)}</p>
           )}
           {loads && (
             <p className="mt-0.5 text-xs text-muted-foreground" data-testid="skill-mechanism">
@@ -238,7 +239,7 @@ function SkillDetailView({
           onChange={() => void toggle(skill)}
           disabled={!editable || pending}
           disabledNote={editable ? undefined : lockedToggleNote(scope)}
-          label={skill.name}
+          label={skillDisplayName(skill.name)}
         />
       </header>
 
@@ -347,11 +348,11 @@ function ReadOnlySkill({ detail, scope }: { detail: SkillDetail; scope: Authored
 }
 
 /**
- * A new skill, at `/w/:slug/skills/new`, opened from Skills' New skill. It asks
- * whom the skill is for in the install dialog's words: "Just me" writes it to
- * the viewer's own skills, which follow them into every workspace; "Everyone in
- * <workspace>" writes it to the workspace, offered only to a member who may
- * write the workspace.
+ * A new skill, at `/w/:slug/plugins/skills/new`, opened from the Skills tab's
+ * New skill. It asks whom the skill is for in the install dialog's words: "Just
+ * me" writes it to the viewer's own skills, which follow them into every
+ * workspace; "Everyone in <workspace>" writes it to the workspace, offered only
+ * to a member who may write the workspace.
  */
 export function NewSkillPage() {
   const { slug = "" } = useParams<{ slug: string }>();

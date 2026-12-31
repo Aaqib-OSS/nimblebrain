@@ -1,13 +1,15 @@
 import { ChevronRight, Search } from "lucide-react";
+import { Link } from "react-router-dom";
 import type { Segment } from "../../lib/plugin-lists";
+import { pluginsPath, skillsPath } from "../../lib/plugins";
 import { cn } from "../../lib/utils";
 
 /**
- * The parts the Plugins and Skills pages share: the header, the Workspace |
- * Personal control with its search, and a row's link and chevron. A row has
- * no menu: it opens its page, where every action is.
+ * The parts the two tabs of Plugins share: the header, the Connectors | Skills
+ * tabs, the Workspace | Personal control with its search, and a row's link and
+ * chevron. A row has no menu: it opens its page, where every action is.
  *
- * Both pages render in the main area beside the docked chat, so their narrow
+ * Both tabs render in the main area beside the docked chat, so their narrow
  * layout follows the `main` container, never the viewport (`web/DESIGN.md`).
  * Under 40rem (the gutter's own breakpoint) the header's action becomes an
  * icon button, the control and search stack full width, and every control is
@@ -36,6 +38,43 @@ export const HEADER_ACTION =
   "shrink-0 @max-[40rem]/main:size-11 @max-[40rem]/main:px-0 [&_svg]:size-4";
 export const HEADER_ACTION_LABEL = "@max-[40rem]/main:sr-only";
 
+/**
+ * Connectors | Skills, the two kinds Plugins holds. Each is its own address,
+ * so these are links, and the one on screen carries `aria-current`. The layout
+ * says which that is from the route it matched: a link comparing its own
+ * address to the location would miss an address written with a trailing slash.
+ */
+export function KindTabs({ slug, current }: { slug: string; current: "connectors" | "skills" }) {
+  const tabs = [
+    { kind: "connectors", label: "Connectors", to: pluginsPath(slug) },
+    { kind: "skills", label: "Skills", to: skillsPath(slug) },
+  ];
+  return (
+    <nav
+      aria-label="Kind"
+      className="flex items-center gap-6 border-b border-border/60"
+      data-testid="kind-tabs"
+    >
+      {tabs.map((tab) => (
+        <Link
+          key={tab.kind}
+          to={tab.to}
+          data-kind={tab.kind}
+          aria-current={tab.kind === current ? "page" : undefined}
+          className={cn(
+            "-mb-px inline-flex shrink-0 items-center border-b-2 pb-2.5 text-sm font-medium transition-colors @max-[40rem]/main:min-h-11",
+            tab.kind === current
+              ? "border-primary text-foreground"
+              : "border-transparent text-muted-foreground hover:text-foreground",
+          )}
+        >
+          {tab.label}
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
 const SEGMENTS: { id: Segment; label: string }[] = [
   { id: "workspace", label: "Workspace" },
   { id: "personal", label: "Personal" },
@@ -58,7 +97,7 @@ export function SegmentBar({
   updateDots?: Record<Segment, number>;
   query: string;
   onQuery: (next: string) => void;
-  /** The search's placeholder and accessible name: "Search plugins". */
+  /** The search's placeholder and accessible name: "Search connectors". */
   searchLabel: string;
 }) {
   return (
@@ -172,3 +211,14 @@ export function RowChevron() {
 export const SECTION_ROW =
   "flex flex-col gap-3 @min-[40rem]/main:flex-row @min-[40rem]/main:items-start @min-[40rem]/main:justify-between @min-[40rem]/main:gap-4";
 export const SECTION_ACTION = "w-full @max-[40rem]/main:h-11 @min-[40rem]/main:w-auto";
+
+/**
+ * A plugin page's title block when it has a labelled action: icon, text and
+ * action in one row on a wide column. On a narrow one the text takes a full row
+ * of its own beneath the icon and the action, since beside them it would be
+ * narrower than the plugin's name and the action would cover it.
+ */
+export const TITLE_ROW = "flex items-start gap-4 @max-[40rem]/main:flex-wrap";
+export const TITLE_TEXT =
+  "min-w-0 flex-1 @max-[40rem]/main:order-last @max-[40rem]/main:basis-full";
+export const TITLE_ACTION = "shrink-0 @max-[40rem]/main:ml-auto";

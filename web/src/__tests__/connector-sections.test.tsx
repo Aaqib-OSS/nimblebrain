@@ -305,6 +305,21 @@ describe("ConnectorHeader — badge and menu", () => {
     expect(title).toBe("Granola");
   });
 
+  test("on a narrow column its text takes a row of its own, clear of a labelled action", async () => {
+    mounted = await mount(
+      <ConnectorHeader
+        installed={dcrConnector()}
+        canManage={true}
+        onChanged={() => {}}
+        onUninstall={() => {}}
+        actions={<a href="/app">Open app</a>}
+      />,
+    );
+    const text = mounted.container.getElementsByTagName("h1")[0]?.parentElement?.parentElement;
+    expect(text?.className).toContain("@max-[40rem]/main:basis-full");
+    expect(text?.parentElement?.className).toContain("@max-[40rem]/main:flex-wrap");
+  });
+
   test("states the connection on the badge, with the account when one is known", async () => {
     mounted = await mount(
       <ConnectorHeader
@@ -384,8 +399,23 @@ describe("DisconnectDialog", () => {
       "stop working in chats and scheduled tasks until someone signs in again",
     );
     expect(text).toContain("stays installed, with its tool permissions");
+    expect(text).toContain("own website too, or Connect may bring back the same account");
     expect(text).toContain("use Remove");
     expect(disconnectConnector).not.toHaveBeenCalled();
+  });
+
+  test("a connector that connects with an API key gets no account-switching hint", async () => {
+    mounted = await mount(
+      <DisconnectDialog
+        installed={composioApiKeyConnector({ state: "running" })}
+        open={true}
+        onOpenChange={() => {}}
+        onDisconnected={() => {}}
+      />,
+    );
+    const text = dialog()?.textContent ?? "";
+    expect(text).toContain("use Remove");
+    expect(text).not.toContain("Switching accounts?");
   });
 
   test("confirming Sign out signs out and refreshes", async () => {
@@ -565,7 +595,7 @@ describe("ConnectorHeader — banner and primary action", () => {
       />,
     );
     expect(mounted.container.textContent).toContain("Not signed in");
-    expect(mounted.container.querySelector(".bg-amber-500")).toBeNull();
+    expect(mounted.container.querySelector(".bg-warning")).toBeNull();
     expect(findButton(mounted.container, "Connect")).not.toBeNull();
     expect(findButton(mounted.container, "Reconnect")).toBeNull();
   });
@@ -580,7 +610,7 @@ describe("ConnectorHeader — banner and primary action", () => {
       />,
     );
     expect(mounted.container.textContent).toContain("Reconnection needed");
-    expect(mounted.container.querySelector(".bg-amber-500")).not.toBeNull();
+    expect(mounted.container.querySelector(".bg-warning")).not.toBeNull();
     expect(findButton(mounted.container, "Reconnect")).not.toBeNull();
   });
 

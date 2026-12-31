@@ -3,7 +3,12 @@ import { Tabs } from "@base-ui/react/tabs";
 import { MoreVertical } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
-import type { Plugin, PluginApp, PluginServer } from "../_generated/platform-schemas/plugins";
+import type {
+  Plugin,
+  PluginApp,
+  PluginServer,
+  PluginSkill,
+} from "../_generated/platform-schemas/plugins";
 import {
   getInstalledConnector,
   grantConnector,
@@ -11,12 +16,18 @@ import {
   listPersonalConnectors,
   listPlugins,
   type PersonalConnector,
+  readSkillBody,
   removePersonalConnector,
   revokeConnector,
   signOutPersonalConnector,
+  uninstallPlugin,
   updatePlugin,
 } from "../api/client";
-import { ConnectorHeader, statusLabel } from "../components/connectors/ConnectorHeader";
+import {
+  ConnectorHeader,
+  SwitchAccountHint,
+  statusLabel,
+} from "../components/connectors/ConnectorHeader";
 import { ConnectorIcon } from "../components/connectors/ConnectorIcon";
 import { ConnectorSettingsSection } from "../components/connectors/ConnectorSettingsSection";
 import { OAuthClientSection } from "../components/connectors/OAuthClientSection";
@@ -31,7 +42,13 @@ import { ToolPermissionsTable } from "../components/connectors/ToolPermissionsTa
 import { UninstallConnectorDialog } from "../components/connectors/UninstallConnectorDialog";
 import { WorkspaceSecretsSection } from "../components/connectors/WorkspaceSecretsSection";
 import { useNotice } from "../components/notices";
-import { SECTION_ACTION, SECTION_ROW } from "../components/plugins/list-parts";
+import {
+  SECTION_ACTION,
+  SECTION_ROW,
+  TITLE_ACTION,
+  TITLE_ROW,
+  TITLE_TEXT,
+} from "../components/plugins/list-parts";
 import { StopUsingDialog } from "../components/plugins/StopUsingDialog";
 import { UsePluginHereDialog } from "../components/plugins/UsePluginHereDialog";
 import { Button } from "../components/ui/button";
@@ -49,12 +66,19 @@ import {
   pluginConnected,
   pluginPath,
   reconnectedSignInNote,
+  unboundSkills,
   workspacePluginForServer,
 } from "../lib/plugins";
 import { secretHeaderFieldsFrom } from "../lib/secret-headers";
+import { skillLoadsText } from "../lib/skill-display";
+import { skillDisplayName } from "../lib/skill-name";
 import { cn } from "../lib/utils";
 import { toSlug, toWsId } from "../lib/workspace-slug";
-import { ConnectorSkillsSection } from "./settings/ConnectorSkillsSection";
+import {
+  ConnectorSkillsSection,
+  SkillReadRow,
+  useSkillBodies,
+} from "./settings/ConnectorSkillsSection";
 import { InlineError } from "./settings/components";
 
 /**
@@ -62,7 +86,8 @@ import { InlineError } from "./settings/components";
  * left-rule update notice above the tabs whenever a catalog update is waiting,
  * and focused underline tabs separating incompatible lifecycles (connector
  * settings iframe, workspace apps, read-only skills, and tool permissions — or
- * workspace grants for a person's plugin).
+ * workspace grants for a person's plugin). A plugin with no server (a skill
+ * installed on its own) has no connection to configure: its page is its skills.
  *
  * One column, because this renders in the main area beside the docked chat
  * (`web/DESIGN.md`).
@@ -94,6 +119,8 @@ function PluginDetail({ slug, pluginRef }: { slug: string; pluginRef: string }) 
   const wsId = toWsId(slug);
   const navigate = useNavigate();
   const [plugin, setPlugin] = useState<Plugin | null | undefined>(undefined);
+  // The whole listing: a skill's tool patterns are named by the plugins they reach.
+  const [plugins, setPlugins] = useState<readonly Plugin[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   // Set only when an uninstall succeeded and a credential outlived it — either
   // stranded by a failed delete or kept for a sibling that still resolves it.
@@ -109,6 +136,7 @@ function PluginDetail({ slug, pluginRef }: { slug: string; pluginRef: string }) 
         const listing = await listPlugins(wsId);
         if (signal?.cancelled || seq !== reqRef.current) return;
         setPlugin(listing.plugins.find((p) => p.id === pluginRef) ?? null);
+        setPlugins(listing.plugins);
         setLoadError(null);
       } catch (err) {
         if (signal?.cancelled || seq !== reqRef.current) return;
@@ -158,9 +186,21 @@ function PluginDetail({ slug, pluginRef }: { slug: string; pluginRef: string }) 
   if (plugin === null) {
     return <p className="text-sm">This plugin is not installed in this workspace.</p>;
   }
+  if (plugin.servers.length === 0) {
+    return (
+      <SkillsPlugin
+        plugin={plugin}
+        plugins={plugins}
+        slug={slug}
+        wsId={wsId}
+        onChanged={() => void refresh()}
+      />
+    );
+  }
   return plugin.owner.kind === "workspace" ? (
     <WorkspacePlugin
       plugin={plugin}
+      plugins={plugins}
       slug={slug}
       wsId={wsId}
       onChanged={() => void refresh()}
@@ -173,7 +213,13 @@ function PluginDetail({ slug, pluginRef }: { slug: string; pluginRef: string }) 
       }}
     />
   ) : (
-    <PersonalPlugin plugin={plugin} slug={slug} wsId={wsId} onChanged={() => void refresh()} />
+    <PersonalPlugin
+      plugin={plugin}
+      plugins={plugins}
+      slug={slug}
+      wsId={wsId}
+      onChanged={() => void refresh()}
+    />
   );
 }
 
@@ -358,6 +404,192 @@ function PluginAppsTab({
   );
 }
 
+/**
+ * An unbound skill's row: when it loads, as the Skills list says it (a tool
+ * pattern is named by the plugin it reaches among `plugins`), and beneath its
+ * body the name it is listed under and its tool patterns.
+ */
+function ownSkillRow(
+  skill: PluginSkill,
+  plugins: readonly Plugin[],
+): Parameters<typeof SkillReadRow>[0]["row"] {
+  const details: string[] = [];
+  if (skill.loadsAs) details.push(`listed as ${skill.loadsAs}`);
+  if (skill.toolAffinity?.length) details.push(`tools ${skill.toolAffinity.join(", ")}`);
+  return {
+    name: skill.name,
+    description: skill.description,
+    loads: skillLoadsText(skill, plugins, { includeDefault: true }) ?? "",
+    details,
+  };
+}
+
+/**
+ * The plugin's skills bound to none of its servers, read-only. Each loads as
+ * its owner's own skills do, so its row says when in the words the Skills list
+ * uses, from what the listing reports of it, and opens to its body. A server's
+ * skills are on that server's Skills tab.
+ */
+function PluginOwnSkills({
+  plugin,
+  plugins,
+  wsId,
+}: {
+  plugin: Plugin;
+  plugins: readonly Plugin[];
+  wsId: string;
+}) {
+  const skills = useMemo(() => unboundSkills(plugin), [plugin]);
+  const { openKey, body, toggle } = useSkillBodies(
+    skills,
+    (skill) => skill.name,
+    // Only a row with an id opens, so the read always has one.
+    (skill) => readSkillBody(wsId, skill.id ?? ""),
+  );
+  if (skills.length === 0) return null;
+  return (
+    <section className="space-y-3" data-testid="plugin-own-skills">
+      <PanelHeading
+        title="Skills"
+        hint={
+          plugin.owner.kind === "person"
+            ? "These load like your own skills, in every workspace you are in. They are read-only: an update replaces them."
+            : "These load like the workspace's own skills. They are read-only: an update replaces them."
+        }
+      />
+      <ul className="border-t border-border/60 divide-y divide-border/60">
+        {skills.map((skill) =>
+          skill.id ? (
+            <SkillReadRow
+              key={skill.name}
+              testId="plugin-own-skill"
+              row={ownSkillRow(skill, plugins)}
+              expanded={openKey === skill.name}
+              body={openKey === skill.name ? body : undefined}
+              onToggle={() => toggle(skill.name)}
+            />
+          ) : (
+            // Its file is not in its owner's pool, so there is nothing to read
+            // and nothing loads: the record's name is all the listing gives.
+            <li
+              key={skill.name}
+              className="py-2.5 text-sm text-foreground"
+              data-testid="plugin-own-skill"
+              data-skill-name={skill.name}
+            >
+              {skillDisplayName(skill.name)}
+            </li>
+          ),
+        )}
+      </ul>
+    </section>
+  );
+}
+
+/**
+ * A plugin with no server: skills installed from a catalog on their own. There
+ * is no connection to sign in, grant or configure, so the page is its name,
+ * its skills, its update, and Remove (by its address) for whoever may change
+ * its owner: the person, or a workspace admin. A required one is not removed.
+ */
+function SkillsPlugin({
+  plugin,
+  plugins,
+  slug,
+  wsId,
+  onChanged,
+}: {
+  plugin: Plugin;
+  plugins: readonly Plugin[];
+  slug: string;
+  wsId: string;
+  onChanged: () => void;
+}) {
+  const navigate = useNavigate();
+  const { workspaces } = useWorkspaceContext();
+  const { refresh: refreshSidebarUpdates } = usePluginUpdates();
+  const canWriteWorkspace = useCanWriteActiveWorkspace();
+  const [confirmingRemove, setConfirmingRemove] = useState(false);
+  const mine = plugin.owner.kind === "person";
+  const canManage = mine || canWriteWorkspace;
+  const workspaceName = workspaces.find((w) => w.id === wsId)?.name ?? "this workspace";
+  const name = plugin.displayName;
+  const address = plugin.address;
+  const removable = canManage && !!address && !plugin.required;
+
+  return (
+    <div className="space-y-6">
+      <div className={removable ? TITLE_ROW : "flex items-start gap-4"}>
+        <ConnectorIcon
+          name={name}
+          iconUrl={plugin.iconUrl}
+          className="mt-0.5 h-11 w-11 rounded-sm text-base"
+        />
+        <div className={removable ? TITLE_TEXT : "min-w-0 flex-1"}>
+          <h1 className="text-2xl font-semibold tracking-tight leading-tight">{name}</h1>
+          <p className="mt-1 text-xs text-muted-foreground" data-testid="plugin-owner">
+            {mine
+              ? "Skills for you, in every workspace"
+              : `Skills for everyone in ${workspaceName}`}
+          </p>
+          {plugin.description && (
+            <p className="mt-2 max-w-[58ch] text-sm text-muted-foreground leading-relaxed">
+              {plugin.description}
+            </p>
+          )}
+        </div>
+        {removable && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className={TITLE_ACTION}
+            data-testid="plugin-remove"
+            onClick={() => setConfirmingRemove(true)}
+          >
+            Remove…
+          </Button>
+        )}
+      </div>
+
+      <UpdateNoticeBand
+        plugin={plugin}
+        workspaceName={workspaceName}
+        wsId={wsId}
+        canManage={canManage}
+        onUpdated={onChanged}
+      />
+
+      <PluginOwnSkills plugin={plugin} plugins={plugins} wsId={wsId} />
+
+      <PluginColophon plugin={plugin} />
+
+      {address && (
+        <ConfirmDialog
+          open={confirmingRemove}
+          onOpenChange={setConfirmingRemove}
+          title={`Remove ${name}?`}
+          description={
+            mine
+              ? "Removes its skills from your account, in every workspace."
+              : `Removes its skills for everyone in ${workspaceName}.`
+          }
+          confirmLabel="Remove"
+          pendingLabel="Removing…"
+          destructive
+          onConfirm={async () => {
+            await uninstallPlugin(address, plugin.owner.kind, wsId);
+            // No connector goes with it, so no lifecycle event refreshes the
+            // sidebar's update count.
+            refreshSidebarUpdates();
+            navigate(`/w/${slug}/plugins`);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
 /** Quiet bottom provenance line for address and required / retired catalog flags. */
 function PluginColophon({ plugin }: { plugin: Plugin }) {
   const statusLine = plugin.required || plugin.noLongerOffered ? catalogLine(plugin) : null;
@@ -376,12 +608,14 @@ type WorkspaceTab = "settings" | "apps" | "skills" | "permissions";
 
 function WorkspacePlugin({
   plugin,
+  plugins,
   slug,
   wsId,
   onChanged,
   onRemoved,
 }: {
   plugin: Plugin;
+  plugins: readonly Plugin[];
   slug: string;
   wsId: string;
   onChanged: () => void;
@@ -418,6 +652,8 @@ function WorkspacePlugin({
           onRemoved={onRemoved}
         />
       ))}
+      <PluginOwnSkills plugin={plugin} plugins={plugins} wsId={wsId} />
+      <PluginColophon plugin={plugin} />
     </div>
   );
 }
@@ -652,8 +888,6 @@ function WorkspaceConnectorView({
         />
       </Tabs.Root>
 
-      {isPrimary && <PluginColophon plugin={plugin} />}
-
       {canManage && (
         <UninstallConnectorDialog
           installed={installed}
@@ -775,11 +1009,13 @@ type PersonalTab = "workspaces" | "apps" | "permissions";
 
 function PersonalPlugin({
   plugin,
+  plugins,
   slug,
   wsId,
   onChanged,
 }: {
   plugin: Plugin;
+  plugins: readonly Plugin[];
   slug: string;
   wsId: string;
   onChanged: () => void;
@@ -1091,6 +1327,8 @@ function PersonalPlugin({
         </Tabs.Panel>
       </Tabs.Root>
 
+      <PluginOwnSkills plugin={plugin} plugins={plugins} wsId={wsId} />
+
       <PluginColophon plugin={plugin} />
 
       <UsePluginHereDialog
@@ -1141,7 +1379,9 @@ function PersonalPlugin({
           await loadConnectors();
           onChanged();
         }}
-      />
+      >
+        <SwitchAccountHint name={name} />
+      </ConfirmDialog>
       <ConfirmDialog
         open={confirmingRemove}
         onOpenChange={setConfirmingRemove}
@@ -1379,7 +1619,7 @@ function PersonalStatus({ plugin }: { plugin: Plugin }) {
         aria-hidden
         className={cn(
           "h-2 w-2 shrink-0 rounded-full",
-          ready ? "bg-emerald-500" : "bg-muted-foreground/50",
+          ready ? "bg-success" : "bg-muted-foreground/50",
         )}
       />
       {label}

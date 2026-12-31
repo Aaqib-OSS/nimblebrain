@@ -226,6 +226,7 @@ import { isTaskForbiddenSkillTool } from "../platform/skills/source.ts";
 import { type BoundServer, startBoundServers, stopBoundServers } from "../plugins/bound-servers.ts";
 import { checkConfiguredPlugins, type ResolvedPlugins } from "../plugins/index.ts";
 import {
+  boundConnectorOf,
   connectionOf,
   createPluginRecordStore,
   type InstalledPluginRecord,
@@ -276,6 +277,7 @@ import {
   type ConnectorOverlayInfo,
   listConnectorOverlays,
   readConnectorSkillCandidates,
+  readPersonalConnectorSkillCandidates,
 } from "../skills/connector-skill-store.ts";
 import {
   CONNECTOR_INSTRUCTIONS_SKILL,
@@ -1002,9 +1004,10 @@ export class Runtime {
    * workspace run one after another (`reconcileRequiredPlugins`).
    */
   private readonly _requiredPasses = new Map<string, Promise<unknown>>();
-  /** In-flight catalog UI placement reconciliation and coalesced re-run flag. */
+  /** In-flight catalog UI placement reconciliation and coalesced pending scope. */
   private _uiReconcileInFlight: Promise<void> | null = null;
-  private _uiReconcileAgain = false;
+  private _uiReconcilePendingAll = false;
+  private readonly _uiReconcilePendingWsIds = new Set<string>();
   /** Earliest epoch ms when an unresolved placement read should retry, or null when clean. */
   private _uiReconcileRetryAt: number | null = null;
   private _catalogRefreshHandle: JobHandle | null = null;
@@ -1927,16 +1930,21 @@ export class Runtime {
   /**
    * Put a contract implementation's notices in a workspace's inbox, under the
    * kernel's source name for the contract. The inbox keeps one item per
-   * (source, id), so a notice answered twice is delivered once. Best-effort: a
-   * refused write is logged and changes nothing else.
+   * (source, id), so a notice answered twice is delivered once. What a notice is
+   * about becomes the item's link, and its owner's name the item's subject, since
+   * an id tells a reader nothing. Best-effort: a refused write is logged and
+   * changes nothing else, so this never rejects.
    */
-  private deliverContractNotices(
+  private async deliverContractNotices(
     contract: string,
     wsId: string,
     notices: readonly RunNotice[],
-  ): void {
+  ): Promise<void> {
     const source = CONTRACT_SOURCE_NAMES.get(contract) ?? contract;
     for (const notice of notices) {
+      const owner = notice.ownerId
+        ? await this._userStore.get(notice.ownerId).catch(() => null)
+        : null;
       try {
         this.getNotificationStore(wsId).append(source, {
           eventId: notice.id,
@@ -1948,6 +1956,8 @@ export class Runtime {
               level: notice.level,
               title: notice.title,
               body: notice.body,
+              ...(owner?.displayName ? { subject: owner.displayName } : {}),
+              ...(notice.resource ? { link: { resource: notice.resource } } : {}),
             },
           },
         });
@@ -3336,14 +3346,15 @@ export class Runtime {
     // other channel delivers it again.
     const composedNames = [skill, guideSkill].flatMap((s) => (s ? [s.manifest.name] : []));
 
-    // Skill catalog + surface-once candidates share one read of the workspace's
-    // connector-overlay store — the pools are all computed above on this path
+    // Skill catalog + surface-once candidates share one read of the overlay
+    // stores (the workspace's, and the person's own for the connections granted
+    // here) — the pools are all computed above on this path
     // already; no second discovery pass. The catalog is name+description only
     // (never load state), so the stable segment's bytes move only on
     // install/authoring events. An unattended run gets the same catalog: it
     // benefits from on-demand guidance at least as much as a chat.
     const connectorOverlayCandidates = candidatesWithoutSuppressed(
-      this.loadConnectorSkillCandidates(spec.workspaceId),
+      await this.loadConnectorSkillCandidates(spec.workspaceId, userId),
       suppressed,
     );
     // Every run can open the catalog: `nb__use_skill` passes any `allowedTools`
@@ -4530,9 +4541,7 @@ export class Runtime {
     }
     for (const record of records) {
       for (const skill of record.skills) {
-        const connector = skill.server
-          ? record.connectors.find((c) => c.key === skill.server)
-          : undefined;
+        const connector = boundConnectorOf(record, skill);
         if (!connector) continue;
         const serverName = connectionOf(connector);
         out.set(serverName, [...(out.get(serverName) ?? []), skill.sha]);
@@ -6255,31 +6264,50 @@ export class Runtime {
 
   /**
    * Re-derive installed workspace connectors' UI placements from the current
-   * catalog listings, updating `instance.ui` and `PlacementRegistry` and
-   * emitting `placements.changed` only for workspaces whose sanitized
-   * placements actually changed. Serialized and coalesced so concurrent catalog
-   * changes never interleave out of order.
+   * catalog listings and installed plugin records, updating `instance.ui` and
+   * `PlacementRegistry` and emitting `placements.changed` only for workspaces
+   * whose sanitized placements actually changed. Pass `wsId` to scope a
+   * workspace-local mutation without sweeping unrelated workspaces. Serialized
+   * and coalesced so concurrent refreshes and mutations never interleave out of
+   * order.
    */
-  reconcileCatalogUi(): Promise<void> {
+  reconcileCatalogUi(wsId?: string): Promise<void> {
+    if (wsId === undefined) {
+      this._uiReconcilePendingAll = true;
+      this._uiReconcilePendingWsIds.clear();
+    } else if (!this._uiReconcilePendingAll) {
+      this._uiReconcilePendingWsIds.add(wsId);
+    }
     if (this._uiReconcileInFlight) {
-      this._uiReconcileAgain = true;
       return this._uiReconcileInFlight;
     }
-    this._uiReconcileInFlight = (async () => {
-      do {
-        this._uiReconcileAgain = false;
-        await this.runCatalogUiReconcile();
-      } while (this._uiReconcileAgain);
-    })().finally(() => {
-      this._uiReconcileInFlight = null;
-    });
-    return this._uiReconcileInFlight;
+    const run = (async () => {
+      try {
+        while (this._uiReconcilePendingAll || this._uiReconcilePendingWsIds.size > 0) {
+          if (this._uiReconcilePendingAll) {
+            this._uiReconcilePendingAll = false;
+            this._uiReconcilePendingWsIds.clear();
+            await this.runCatalogUiReconcile();
+          } else {
+            const wsIds = [...this._uiReconcilePendingWsIds];
+            this._uiReconcilePendingWsIds.clear();
+            await this.runCatalogUiReconcile(wsIds);
+          }
+        }
+      } finally {
+        this._uiReconcileInFlight = null;
+      }
+    })();
+    this._uiReconcileInFlight = run;
+    return run;
   }
 
-  private async runCatalogUiReconcile(): Promise<void> {
-    const instances = this.lifecycle.getInstances();
+  private async runCatalogUiReconcile(wsIds?: readonly string[]): Promise<void> {
+    const scope = wsIds ? new Set(wsIds) : null;
+    const allInstances = this.lifecycle.getInstances();
+    const instances = scope ? allInstances.filter((inst) => scope.has(inst.wsId)) : allInstances;
     if (instances.length === 0) {
-      this._uiReconcileRetryAt = null;
+      if (!scope) this._uiReconcileRetryAt = null;
       return;
     }
     const base = this.getConnectorCatalog();
@@ -6299,9 +6327,17 @@ export class Runtime {
     for (const wsId of affected) {
       this.defaultEvents.emit({ type: "placements.changed", data: { wsId } });
     }
-    this._uiReconcileRetryAt = retryAt;
-    if (retryAt !== null) {
-      this._catalogRefreshHandle?.wake({ at: retryAt });
+    if (scope) {
+      if (retryAt !== null) {
+        this._uiReconcileRetryAt =
+          this._uiReconcileRetryAt === null ? retryAt : Math.min(this._uiReconcileRetryAt, retryAt);
+        this._catalogRefreshHandle?.wake({ at: this._uiReconcileRetryAt });
+      }
+    } else {
+      this._uiReconcileRetryAt = retryAt;
+      if (retryAt !== null) {
+        this._catalogRefreshHandle?.wake({ at: retryAt });
+      }
     }
   }
 
@@ -6558,7 +6594,7 @@ export class Runtime {
     // biome-ignore lint/plugin/double-cast: `BoundServer.call` checked the answer against `offer_event`'s output schema, which this type states
     const answer = structured as unknown as OfferEventAnswer;
     const notices = answer.notices ?? [];
-    if (notices.length > 0) this.deliverContractNotices(TASKS_CONTRACT, req.wsId, notices);
+    if (notices.length > 0) await this.deliverContractNotices(TASKS_CONTRACT, req.wsId, notices);
     if (answer.accepted) return { accepted: true };
     const { outcome, classification, reason } = answer;
     return { accepted: false, outcome, classification, reason };
@@ -7120,18 +7156,69 @@ export class Runtime {
   /**
    * Connector-skill overlay candidates for a turn — curated connector
    * guidance materialized into the FOCUSED workspace's `connector-skills/`
-   * store (a sibling of `skills/`). Returned as the engine's lightweight
-   * candidate shape and handed to `engine.run` via
+   * store (a sibling of `skills/`), and the bound skills of `userId`'s own
+   * plugins for the connections they granted this workspace
+   * ({@link personalConnectorSkillCandidates}). Returned as the engine's
+   * lightweight candidate shape and handed to `engine.run` via
    * `RunConfig.connectorSkillCandidates`, where the surface-once hook
    * matches them by tool-affinity. They are deliberately NOT merged into
    * `loadConversationSkills` — that pool composes into the system prompt /
    * Layer-3, and connector overlays must only ever ride the conversation
    * history. Empty when nothing was materialized (feature off, or no overlay
-   * curated for the workspace's connectors).
+   * curated for the connectors).
+   *
+   * The one reader of both stores: a run's candidates, its skill catalog,
+   * `nb__use_skill` and the mute's validation set all take this union, so a
+   * name one of them accepts is a name the others know.
    */
-  loadConnectorSkillCandidates(wsId: string): ConnectorSkillCandidate[] {
+  async loadConnectorSkillCandidates(
+    wsId: string,
+    userId: string | null,
+  ): Promise<ConnectorSkillCandidate[]> {
     const dir = this.getWorkspaceContext(wsId).getDataPath(CONNECTOR_SKILLS_SUBDIR);
-    return readConnectorSkillCandidates(dir);
+    const workspace = readConnectorSkillCandidates(dir);
+    if (!userId) return workspace;
+    return [...workspace, ...(await this.personalConnectorSkillCandidates(userId, wsId))];
+  }
+
+  /**
+   * The bound skills of a person's own plugins, for that person's run in
+   * `wsId`. A bound skill goes where its connection's tools go: a personal
+   * connection's tools reach only its owner's runs, only in a workspace the
+   * owner granted it to, and under the `my_` marker
+   * ({@link listToolsForWorkspace}). So this reads the owner's store alone,
+   * keeps the skills of the connections granted to `wsId` (the grant read
+   * `_listGrantedPersonalConnectorTools` makes), and names and binds each
+   * under the marked source, which a workspace connection of the same server
+   * name never carries. No other member's store is read, and an ungranted workspace gets
+   * none, so the workspace wall holds for the skill as it does for the tools.
+   */
+  private async personalConnectorSkillCandidates(
+    userId: string,
+    wsId: string,
+  ): Promise<ConnectorSkillCandidate[]> {
+    // Contained like the tool listing's grant read: a person whose grants
+    // cannot be read gets no personal tools, so no guidance for them, and the
+    // run goes on.
+    let granted: string[];
+    try {
+      granted = await this.getPermissionStore().connectorsGrantedTo(userId, wsId);
+    } catch (err) {
+      log.debug(
+        "mcp",
+        `[runtime] personal-connector skills: skipping for "${userId}" in "${wsId}" — ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return [];
+    }
+    if (granted.length === 0) return [];
+    const { connectorSkills } = managedSkillRoots(this.getWorkDir(), { kind: "person", userId });
+    return readPersonalConnectorSkillCandidates(
+      connectorSkills,
+      granted,
+      personalConnectorWireName,
+    );
   }
 
   /**
@@ -7170,11 +7257,12 @@ export class Runtime {
   /**
    * Every skill the given workspace's conversations can activate on demand —
    * the union the skill catalog is projected from: the conversation tiers'
-   * `dynamic` skills, the workspace's `dynamic` connector skills, and its curated
-   * connector overlays. Backs the `nb__use_skill` tool's name validation and
-   * body lookup, resolving through the same workspace-walled loaders the
-   * request path composes with — a skill in another workspace can neither
-   * appear nor be activated here.
+   * `dynamic` skills, the workspace's `dynamic` connector skills, its curated
+   * connector overlays, and `userId`'s own for the personal connections they
+   * granted here. Backs the `nb__use_skill` tool's name validation and body
+   * lookup, resolving through the same workspace-walled loaders the request
+   * path composes with — a skill in another workspace, or of another member,
+   * can neither appear nor be activated here.
    */
   async listActivatableSkills(wsId: string, userId: string | null): Promise<ActivatableSkill[]> {
     const fsCapability = partitionSkillsByRole(
@@ -7186,7 +7274,7 @@ export class Runtime {
     return collectActivatableSkills({
       fsCapability,
       connectorCapability,
-      connectorCandidates: this.loadConnectorSkillCandidates(wsId),
+      connectorCandidates: await this.loadConnectorSkillCandidates(wsId, userId),
     });
   }
 
@@ -7206,7 +7294,7 @@ export class Runtime {
       ...this.loadConversationSkills(wsId, userId).map((sk) => sk.manifest.name),
       ...connector.context.map((sk) => sk.manifest.name),
       ...connector.capability.map((sk) => sk.manifest.name),
-      ...this.loadConnectorSkillCandidates(wsId).map((c) => c.name),
+      ...(await this.loadConnectorSkillCandidates(wsId, userId)).map((c) => c.name),
     ]);
   }
 
@@ -8656,7 +8744,8 @@ async function resolveDeclaredSkills(
 /**
  * Every skill bound to a tool, from every source, as the engine's delivery
  * candidates: the conversation tiers' `dynamic` skills (core, org, workspace,
- * user), the workspace's server-published ones, and its curated overlays. One
+ * user), the workspace's server-published ones, and the overlays (the
+ * workspace's, and the person's own for their granted connections). One
  * candidate set, so a tenant's skill bound to a connector's tool reaches the
  * model on the same call as the connector's own.
  *

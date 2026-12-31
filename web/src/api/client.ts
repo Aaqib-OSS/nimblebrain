@@ -10,7 +10,7 @@ import type {
 } from "../_generated/connector-catalog/connectors/catalog/types";
 import type { ToolInput } from "../_generated/platform-schemas/catalog";
 import type { PluginsListOutput } from "../_generated/platform-schemas/plugins";
-import type { SkillsSetHereOutput } from "../_generated/platform-schemas/skills";
+import type { SkillDetail, SkillsSetHereOutput } from "../_generated/platform-schemas/skills";
 import { addAuthBreadcrumb, captureLogout, setSentryWorkspace } from "../sentry";
 import type {
   ApiErrorBody,
@@ -868,6 +868,24 @@ export async function readConnectorSkill(
 }
 
 /**
+ * One skill's stored body, by the id a listing gives it: `skills__list`'s `id`,
+ * or a plugin listing's for a skill bound to none of its servers. `overLimitBy`
+ * is set when the body is longer than the platform delivers, by that many
+ * characters: its last sections are cut when the skill loads.
+ */
+export async function readSkillBody(
+  workspaceId: string,
+  id: string,
+): Promise<{ body: string; overLimitBy?: number }> {
+  const result = await callTool("skills", "read", { id }, { workspaceId });
+  const detail = unwrapStructured<SkillDetail>(result, "read");
+  return {
+    body: detail.content,
+    ...(detail.overLimitBy ? { overLimitBy: detail.overLimitBy } : {}),
+  };
+}
+
+/**
  * Turn one of the caller's own skills on or off in a workspace. `skillId` is
  * the path `skills__list` reports for a `user`-scope skill; that listing's
  * `onHere` is the current state.
@@ -1055,6 +1073,26 @@ export async function uninstallConnector(
     serverName,
     scope,
   });
+  return unwrapStructured(result, "uninstall");
+}
+
+/**
+ * Remove a catalog plugin by its address (`uninstall`): everything its record
+ * lists goes, its connections and its skills. For a plugin with no server,
+ * which no connector's uninstall reaches. A workspace plugin is removed in
+ * `workspaceId`; a person's own plugin from their identity.
+ */
+export async function uninstallPlugin(
+  address: string,
+  owner: "workspace" | "person",
+  workspaceId: string,
+): Promise<{ ok: boolean }> {
+  const result = await callTool(
+    "nb",
+    "manage_connectors",
+    { action: "uninstall", address, ...(owner === "person" ? { scope: "identity" } : {}) },
+    { workspaceId },
+  );
   return unwrapStructured(result, "uninstall");
 }
 

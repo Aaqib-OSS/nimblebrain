@@ -2,6 +2,42 @@
 
 ## [Unreleased]
 
+## [0.106.0] - 2026-12-31
+
+### Breaking
+
+- The tasks contract is `ai.nimblebrain.tasks` 1.2: a notice may say what it is about (`resource`) and whose it is (`ownerId`). A tasks plugin other than the built-in one must implement 1.2 to bind ([contract](https://github.com/NimbleBrainInc/nimblebrain/blob/main/contracts/tasks/CONTRACT.md)).
+
+### Changed
+
+- A skill's name reads as words everywhere the web shows it: `meeting-recaps` is **Meeting recaps** on the Skills page, on plugin pages, in settings and in chat ([docs](https://docs.nimblebrain.ai/using/skills/#the-skills-tab)).
+- Scheduled task notices in the inbox say in plain words what happened and whose task it is, and link to the run, task or batch ([docs](https://docs.nimblebrain.ai/using/tasks/#notices)).
+- A plugin's skill bound to none of its servers says when it loads, on the Skills page and on its plugin's page, and opens there to its body, and in chat it carries its plugin's label; the Skills page counts the skills plugins bring and opens on the list that has any ([docs](https://docs.nimblebrain.ai/using/skills/#auditing-what-connectors-contribute)).
+
+### Fixed
+
+- With the chat docked in a narrow window, **Open app** no longer covers a plugin's name on its page.
+- Skill names write product names as their owners do and **DB** in capitals: **GitHub direct**, **DB query**.
+- An app's content policy applies however its HTML is written, and an app's frame navigates only to domains its server declares: other links must open in a new tab ([docs](https://docs.nimblebrain.ai/apps/local-dev/#iframe-sandbox-restrictions)).
+- Links in a task run's result open in a new tab.
+- In a docked chat, a long skill name no longer covers the plugin and token count beside it in the skills line and the **In context** panel.
+- A `<form>` in an app's view works: Save and Enter reach the app's submit handler. The form cannot post anywhere itself ([docs](https://docs.nimblebrain.ai/apps/local-dev/#iframe-sandbox-restrictions)).
+- An inbox item whose link names a record an installed app serves opens that record in the app.
+- The inbox's **Mark all** clears every unread item the filters match, not just the rows loaded, and asks first when that includes items not on screen ([docs](https://docs.nimblebrain.ai/using/notifications/#the-inbox)).
+- A skill installed from a catalog on its own is listed with the other plugins, with a page that shows its skills and removes it, and **From your plugins** on the Skills page names every skill a plugin brings, the ones bound to no server included. `list_plugins` reports those as `kind: "unbound"` with no `serverName` ([docs](https://docs.nimblebrain.ai/using/skills/#auditing-what-connectors-contribute)).
+- A skill bound to a server of one of your own plugins reaches your chats and task runs in a workspace where that connection is on, before your connector's tool first runs; it was installed and never delivered ([docs](https://docs.nimblebrain.ai/using/skills/#connector-skill-overlays)).
+
+## [0.105.1] - 2026-12-30
+
+### Changed
+
+- Signing out of a plugin says to sign out on the vendor's own website too when switching accounts, since not every vendor honors a fresh login ([docs](https://docs.nimblebrain.ai/using/connectors/#choosing-the-account)).
+
+### Fixed
+
+- Updating, reinstalling, or uninstalling a workspace plugin immediately reconciles its connectors' live host UI placements and refreshes open web shells without a restart ([#2603](https://github.com/NimbleBrainInc/nimblebrain/issues/2603)).
+- Numbered and bulleted lists in answers, artifacts and skill pages show their numbers, bullets and indents, and quotes show their bar ([#2592](https://github.com/NimbleBrainInc/nimblebrain/issues/2592)).
+
 ## [0.105.0] - 2026-12-30
 
 ### Changed

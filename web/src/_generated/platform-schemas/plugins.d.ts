@@ -36,13 +36,37 @@ export declare const PluginServer: import("@sinclair/typebox").TObject<{
     }>, import("@sinclair/typebox").TNull]>;
 }>;
 export type PluginServer = Static<typeof PluginServer>;
-/** A skill that comes with the plugin: a curated overlay, or one its server publishes. */
+/**
+ * A skill that comes with the plugin and reaches this workspace: one bound to
+ * a connection of it, or an unbound one its installed-plugin record names
+ * (ADR-0077). A bound skill is its connection's, so every plugin that has the
+ * connection lists it.
+ */
 export declare const PluginSkill: import("@sinclair/typebox").TObject<{
     name: import("@sinclair/typebox").TString;
     description: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
-    kind: import("@sinclair/typebox").TUnsafe<"overlay" | "published">;
-    /** The server the skill is bound to. */
-    serverName: import("@sinclair/typebox").TString;
+    /**
+     * - `overlay`: a managed skill bound to one of the plugin's servers,
+     *   delivered on that server's first tool call.
+     * - `published`: a skill one of its servers publishes.
+     * - `unbound`: a managed skill bound to no server. It loads as its owner's
+     *   skills do, under the name in `loadsAs` (`plugin:<address>:<name>`).
+     */
+    kind: import("@sinclair/typebox").TUnsafe<"overlay" | "published" | "unbound">;
+    /** The server the skill is bound to. Absent for an `unbound` skill. */
+    serverName: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
+    /** What `skills__read` takes to read it: the `id` `skills__list` gives it. */
+    id: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
+    /** The name it loads under, as the skill catalog and `nb__use_skill` name it. */
+    loadsAs: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
+    /** How it reaches the model, by the rule every skill listing uses. */
+    loading: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TObject<{
+        mechanism: import("@sinclair/typebox").TUnsafe<"always" | "on_request" | "tool_affinity" | "trigger">;
+    }>>;
+    /** The tool patterns it names, when it has any. */
+    toolAffinity: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TArray<import("@sinclair/typebox").TString>>;
+    /** The phrases that load it, when it has any. */
+    triggers: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TArray<import("@sinclair/typebox").TString>>;
 }>;
 export type PluginSkill = Static<typeof PluginSkill>;
 /** A view one of the plugin's servers places in the shell's sidebar. */
@@ -70,10 +94,11 @@ export declare const Plugin: import("@sinclair/typebox").TObject<{
     }>]>;
     /**
      * Whether the plugin acts in the requested workspace. Always true for a
-     * workspace plugin; for a person's plugin, whether its owner granted it here.
+     * workspace plugin; for a person's plugin, whether its owner granted every
+     * connection it has here, so one with no connection acts here.
      */
     granted: import("@sinclair/typebox").TBoolean;
-    /** One or more servers. */
+    /** Its connections here. None for a plugin that brings only skills. */
     servers: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
         /** The connector's server name: its tool namespace and the key every other `manage_connectors` action takes. */
         serverName: import("@sinclair/typebox").TString;
@@ -86,12 +111,38 @@ export declare const Plugin: import("@sinclair/typebox").TObject<{
             name: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
         }>, import("@sinclair/typebox").TNull]>;
     }>>;
+    /**
+     * The skills that reach the requested workspace. For a person's plugin: an
+     * unbound one loads in every workspace its owner is in, granted here or not,
+     * and a bound (`overlay`) one is delivered by its connection's tools, so it
+     * is listed only where that connection is granted. A person's skills reach
+     * their owner's runs alone.
+     */
     skills: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
         name: import("@sinclair/typebox").TString;
         description: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
-        kind: import("@sinclair/typebox").TUnsafe<"overlay" | "published">;
-        /** The server the skill is bound to. */
-        serverName: import("@sinclair/typebox").TString;
+        /**
+         * - `overlay`: a managed skill bound to one of the plugin's servers,
+         *   delivered on that server's first tool call.
+         * - `published`: a skill one of its servers publishes.
+         * - `unbound`: a managed skill bound to no server. It loads as its owner's
+         *   skills do, under the name in `loadsAs` (`plugin:<address>:<name>`).
+         */
+        kind: import("@sinclair/typebox").TUnsafe<"overlay" | "published" | "unbound">;
+        /** The server the skill is bound to. Absent for an `unbound` skill. */
+        serverName: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
+        /** What `skills__read` takes to read it: the `id` `skills__list` gives it. */
+        id: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
+        /** The name it loads under, as the skill catalog and `nb__use_skill` name it. */
+        loadsAs: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
+        /** How it reaches the model, by the rule every skill listing uses. */
+        loading: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TObject<{
+            mechanism: import("@sinclair/typebox").TUnsafe<"always" | "on_request" | "tool_affinity" | "trigger">;
+        }>>;
+        /** The tool patterns it names, when it has any. */
+        toolAffinity: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TArray<import("@sinclair/typebox").TString>>;
+        /** The phrases that load it, when it has any. */
+        triggers: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TArray<import("@sinclair/typebox").TString>>;
     }>>;
     apps: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
         label: import("@sinclair/typebox").TString;
@@ -146,10 +197,11 @@ export declare const PluginsListOutput: import("@sinclair/typebox").TObject<{
         }>]>;
         /**
          * Whether the plugin acts in the requested workspace. Always true for a
-         * workspace plugin; for a person's plugin, whether its owner granted it here.
+         * workspace plugin; for a person's plugin, whether its owner granted every
+         * connection it has here, so one with no connection acts here.
          */
         granted: import("@sinclair/typebox").TBoolean;
-        /** One or more servers. */
+        /** Its connections here. None for a plugin that brings only skills. */
         servers: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
             /** The connector's server name: its tool namespace and the key every other `manage_connectors` action takes. */
             serverName: import("@sinclair/typebox").TString;
@@ -162,12 +214,38 @@ export declare const PluginsListOutput: import("@sinclair/typebox").TObject<{
                 name: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
             }>, import("@sinclair/typebox").TNull]>;
         }>>;
+        /**
+         * The skills that reach the requested workspace. For a person's plugin: an
+         * unbound one loads in every workspace its owner is in, granted here or not,
+         * and a bound (`overlay`) one is delivered by its connection's tools, so it
+         * is listed only where that connection is granted. A person's skills reach
+         * their owner's runs alone.
+         */
         skills: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
             name: import("@sinclair/typebox").TString;
             description: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
-            kind: import("@sinclair/typebox").TUnsafe<"overlay" | "published">;
-            /** The server the skill is bound to. */
-            serverName: import("@sinclair/typebox").TString;
+            /**
+             * - `overlay`: a managed skill bound to one of the plugin's servers,
+             *   delivered on that server's first tool call.
+             * - `published`: a skill one of its servers publishes.
+             * - `unbound`: a managed skill bound to no server. It loads as its owner's
+             *   skills do, under the name in `loadsAs` (`plugin:<address>:<name>`).
+             */
+            kind: import("@sinclair/typebox").TUnsafe<"overlay" | "published" | "unbound">;
+            /** The server the skill is bound to. Absent for an `unbound` skill. */
+            serverName: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
+            /** What `skills__read` takes to read it: the `id` `skills__list` gives it. */
+            id: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
+            /** The name it loads under, as the skill catalog and `nb__use_skill` name it. */
+            loadsAs: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TString>;
+            /** How it reaches the model, by the rule every skill listing uses. */
+            loading: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TObject<{
+                mechanism: import("@sinclair/typebox").TUnsafe<"always" | "on_request" | "tool_affinity" | "trigger">;
+            }>>;
+            /** The tool patterns it names, when it has any. */
+            toolAffinity: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TArray<import("@sinclair/typebox").TString>>;
+            /** The phrases that load it, when it has any. */
+            triggers: import("@sinclair/typebox").TOptional<import("@sinclair/typebox").TArray<import("@sinclair/typebox").TString>>;
         }>>;
         apps: import("@sinclair/typebox").TArray<import("@sinclair/typebox").TObject<{
             label: import("@sinclair/typebox").TString;

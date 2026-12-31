@@ -10,7 +10,9 @@ import type {
 } from "../_generated/platform-schemas/compose";
 import { callTool } from "../api/client";
 import { orderedSources, SOURCE_LABEL, sourceDetail } from "../lib/context-sources";
+import { skillsPath } from "../lib/plugins";
 import { formatTokenCount, nameFromSkillId } from "../lib/skill-display";
+import { skillDisplayName } from "../lib/skill-name";
 import { parseToolResponse } from "../lib/tool-response";
 
 /**
@@ -154,7 +156,7 @@ export function ContextInspectorPage() {
             <span className="font-mono">{convId}</span>
           </span>
           {slug && (
-            <Link to={`/w/${slug}/plugins`} className="shrink-0 hover:text-foreground">
+            <Link to={skillsPath(slug)} className="shrink-0 hover:text-foreground">
               Manage skills ↗
             </Link>
           )}
@@ -350,7 +352,7 @@ function isNamedFile(l: TracedLayerView): boolean {
 function layerTitle(l: TracedLayerView): string {
   // `TracedLayerView` carries no name, so a file-backed layer is named from its
   // id — through the shared helper, never a local copy of the rule.
-  return isNamedFile(l) ? nameFromSkillId(l.id) : (LAYER_LABEL[l.kind] ?? l.kind);
+  return isNamedFile(l) ? skillDisplayName(nameFromSkillId(l.id)) : (LAYER_LABEL[l.kind] ?? l.kind);
 }
 
 /** Muted descriptor under a named skill (its kind); empty for structural layers. */
@@ -501,7 +503,7 @@ function AccordionRow({
  *  a re-derived copy of it. */
 function LayerBody({ layer }: { layer: TracedLayerView }) {
   return (
-    <pre className="text-xs leading-relaxed whitespace-pre-wrap break-words font-mono text-foreground bg-muted/40 border border-border rounded-lg p-4 m-0">
+    <pre className="text-xs leading-relaxed whitespace-pre-wrap break-words font-mono text-foreground bg-muted/50 border border-border rounded-lg p-4 m-0">
       {layer.text}
     </pre>
   );

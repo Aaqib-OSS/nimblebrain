@@ -7,6 +7,8 @@ import {
   initiateComposioOAuth,
   initiateMcpOAuth,
 } from "../../api/client";
+import { cn } from "../../lib/utils";
+import { TITLE_ACTION, TITLE_ROW, TITLE_TEXT } from "../plugins/list-parts";
 import { Button } from "../ui/button";
 import { ConfirmDialog } from "../ui/confirm-dialog";
 import { ComposioApiKeyModal } from "./ComposioApiKeyModal";
@@ -260,13 +262,13 @@ function IdentityRow({
   menu: ReactNode;
 }) {
   return (
-    <div className="flex items-start gap-4">
+    <div className={actions ? TITLE_ROW : "flex items-start gap-4"}>
       <ConnectorIcon
         name={name}
         iconUrl={installed.iconUrl}
         className="mt-0.5 h-11 w-11 rounded-sm text-base"
       />
-      <div className="flex-1 min-w-0">
+      <div className={actions ? TITLE_TEXT : "min-w-0 flex-1"}>
         <div className="flex items-center gap-3 flex-wrap">
           <h1 className="text-2xl font-semibold tracking-tight leading-tight">{name}</h1>
           <StatusBadge installed={installed} />
@@ -278,7 +280,7 @@ function IdentityRow({
           </p>
         )}
       </div>
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className={cn("flex items-center gap-1.5", actions ? TITLE_ACTION : "shrink-0")}>
         {actions}
         {menu}
       </div>
@@ -305,6 +307,21 @@ function StatusBadge({ installed }: { installed: InstalledConnector }) {
 }
 
 /**
+ * How to connect as someone else, for a Sign out confirm. The vendor keeps its
+ * own sign-in in the browser, which Sign out cannot end, and not every vendor
+ * honors Connect's request for a fresh login, so signing out here alone can
+ * bring the same account back.
+ */
+export function SwitchAccountHint({ name }: { name: string }) {
+  return (
+    <p className="text-muted-foreground">
+      Switching accounts? Sign out on {name}'s own website too, or Connect may bring back the same
+      account.
+    </p>
+  );
+}
+
+/**
  * Sign out asks first, and says what it leaves: the account is shared, so it
  * goes for everyone, while the install, its tool permissions and its settings stay,
  * and Remove is what removes them. Without that, a signed-out connector reads
@@ -323,6 +340,9 @@ export function DisconnectDialog({
   onDisconnected: () => void;
 }) {
   const name = installed.displayName;
+  const cat = installed.catalog;
+  // With an API key, Connect opens no vendor sign-in that could bring the same account back.
+  const connectsWithApiKey = cat?.auth === "composio" && cat.composio?.authScheme === "API_KEY";
   return (
     <ConfirmDialog
       open={open}
@@ -340,6 +360,7 @@ export function DisconnectDialog({
       <p className="text-muted-foreground">
         {name} stays installed, with its tool permissions and settings. To remove it, use Remove.
       </p>
+      {!connectsWithApiKey && <SwitchAccountHint name={name} />}
     </ConfirmDialog>
   );
 }
@@ -588,17 +609,17 @@ function StatusDot({
   className?: string;
 }) {
   const cls: Record<InstalledConnector["status"], string> = {
-    ready: "bg-emerald-500",
-    needs_setup: "bg-amber-500",
+    ready: "bg-success",
+    needs_setup: "bg-warning",
     // At rest, not a warning: never connected, or disconnected on purpose.
     not_connected: "bg-muted-foreground/50",
-    needs_auth: "bg-amber-500",
+    needs_auth: "bg-warning",
     // Pulse on connecting/starting is the one motion exception — it
     // signals "in-flight, do not retry yet" and disappears as soon
     // as the state resolves. Silent CSS, no JS animation library.
-    connecting: "bg-blue-500 animate-pulse",
-    starting: "bg-blue-500 animate-pulse",
-    failed: "bg-rose-500",
+    connecting: "bg-primary animate-pulse",
+    starting: "bg-primary animate-pulse",
+    failed: "bg-destructive",
   };
   return (
     <span className={`${className} h-2 w-2 rounded-full ${cls[status]} shrink-0`} aria-hidden />

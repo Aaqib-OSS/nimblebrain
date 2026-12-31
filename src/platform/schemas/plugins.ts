@@ -1,5 +1,6 @@
 import { type Static, Type } from "@sinclair/typebox";
 import { StringEnum } from "./_shared.ts";
+import { SkillLoading } from "./skills.ts";
 
 // The plugin listing: `nb__manage_connectors` `list_plugins` (ADR-0068,
 // ADR-0069 "Every listing says whose it is"). A client shows a plugin from these
@@ -47,13 +48,40 @@ export const PluginServer = Type.Object({
 });
 export type PluginServer = Static<typeof PluginServer>;
 
-/** A skill that comes with the plugin: a curated overlay, or one its server publishes. */
+/**
+ * A skill that comes with the plugin and reaches this workspace: one bound to
+ * a connection of it, or an unbound one its installed-plugin record names
+ * (ADR-0077). A bound skill is its connection's, so every plugin that has the
+ * connection lists it.
+ */
 export const PluginSkill = Type.Object({
   name: Type.String(),
   description: Type.Optional(Type.String()),
-  kind: StringEnum(["overlay", "published"] as const),
-  /** The server the skill is bound to. */
-  serverName: Type.String(),
+  /**
+   * - `overlay`: a managed skill bound to one of the plugin's servers,
+   *   delivered on that server's first tool call.
+   * - `published`: a skill one of its servers publishes.
+   * - `unbound`: a managed skill bound to no server. It loads as its owner's
+   *   skills do, under the name in `loadsAs` (`plugin:<address>:<name>`).
+   */
+  kind: StringEnum(["overlay", "published", "unbound"] as const),
+  /** The server the skill is bound to. Absent for an `unbound` skill. */
+  serverName: Type.Optional(Type.String()),
+  // The fields below are an `unbound` skill's, read from its file in its
+  // owner's skill pool: what `skills__list` reports of it, so a client shows
+  // when it loads and reads it without a second listing or a rule of its own.
+  // All are absent for a bound skill (`list_bound_skills` and
+  // `read_bound_skill` have those) and for one whose file is not in the pool.
+  /** What `skills__read` takes to read it: the `id` `skills__list` gives it. */
+  id: Type.Optional(Type.String()),
+  /** The name it loads under, as the skill catalog and `nb__use_skill` name it. */
+  loadsAs: Type.Optional(Type.String()),
+  /** How it reaches the model, by the rule every skill listing uses. */
+  loading: Type.Optional(SkillLoading),
+  /** The tool patterns it names, when it has any. */
+  toolAffinity: Type.Optional(Type.Array(Type.String())),
+  /** The phrases that load it, when it has any. */
+  triggers: Type.Optional(Type.Array(Type.String())),
 });
 export type PluginSkill = Static<typeof PluginSkill>;
 
@@ -79,11 +107,19 @@ export const Plugin = Type.Object({
   owner: PluginOwner,
   /**
    * Whether the plugin acts in the requested workspace. Always true for a
-   * workspace plugin; for a person's plugin, whether its owner granted it here.
+   * workspace plugin; for a person's plugin, whether its owner granted every
+   * connection it has here, so one with no connection acts here.
    */
   granted: Type.Boolean(),
-  /** One or more servers. */
+  /** Its connections here. None for a plugin that brings only skills. */
   servers: Type.Array(PluginServer),
+  /**
+   * The skills that reach the requested workspace. For a person's plugin: an
+   * unbound one loads in every workspace its owner is in, granted here or not,
+   * and a bound (`overlay`) one is delivered by its connection's tools, so it
+   * is listed only where that connection is granted. A person's skills reach
+   * their owner's runs alone.
+   */
   skills: Type.Array(PluginSkill),
   apps: Type.Array(PluginApp),
   /**

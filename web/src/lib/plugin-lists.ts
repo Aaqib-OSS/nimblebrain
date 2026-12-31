@@ -3,11 +3,11 @@ import type { AuthoredSkill } from "./authored-skills";
 import { isActionableUpdate, pluginAccount } from "./plugins";
 
 /**
- * The models behind the Plugins and Skills pages: what each lists in a
- * segment, filtered by a search. Pure, so the arrangement is tested without
- * rendering it.
+ * The models behind the two tabs of Plugins, Connectors and Skills: what each
+ * lists in a segment, filtered by a search. Pure, so the arrangement is tested
+ * without rendering it.
  *
- * Both pages split by whose an item is (ADR-0069 and the skill tiers).
+ * Both tabs split by whose an item is (ADR-0069 and the skill tiers).
  * **Workspace** is what acts for everyone here: the workspace's plugins, its
  * skills and the org's. **Personal** is the viewer's own: their plugins,
  * whether or not they are on here, and their skills.
@@ -151,20 +151,25 @@ export function buildPluginsModel(
   };
 }
 
-/** A skill that came with a plugin, as the Skills page lists it. */
+/** A skill that came with a plugin, as the Skills tab lists it. */
 export interface PluginSkillRow {
   skill: PluginSkill;
   plugin: Plugin;
 }
 
 export interface SkillsModel {
-  /** How many authored skills each segment holds, before the search. */
+  /**
+   * How many skills each segment lists, before the search: the authored ones
+   * and the ones its plugins bring here.
+   */
   counts: Record<Segment, number>;
   /** The segment's authored skills that match the search, by name. */
   rows: AuthoredSkill[];
   /**
-   * Skills that came with the segment's plugins acting here and match the
-   * search, by name. A person's plugin not on here brings nothing here.
+   * Skills that came with the segment's plugins and match the search, by
+   * name. The listing gives a plugin only the skills that reach this
+   * workspace (a skill bound to a connection where that connection is on, one
+   * bound to none wherever its owner is), so none is filtered here.
    */
   fromPlugins: PluginSkillRow[];
 }
@@ -175,16 +180,17 @@ export function buildSkillsModel(
   opts: { segment: Segment; query: string },
 ): SkillsModel {
   const terms = searchTerms(opts.query);
+  const brought = plugins.flatMap((plugin) => plugin.skills.map((skill) => ({ skill, plugin })));
   const counts: Record<Segment, number> = { workspace: 0, personal: 0 };
   for (const s of skills) counts[skillSegment(s)] += 1;
+  for (const { plugin } of brought) counts[pluginSegment(plugin)] += 1;
 
   const rows = skills
     .filter((s) => skillSegment(s) === opts.segment)
     .filter((s) => matches(`${s.name} ${s.description ?? ""}`, terms))
     .sort((a, b) => byName(a.name, b.name));
-  const fromPlugins = plugins
-    .filter((p) => pluginSegment(p) === opts.segment && p.granted)
-    .flatMap((plugin) => plugin.skills.map((skill) => ({ skill, plugin })))
+  const fromPlugins = brought
+    .filter(({ plugin }) => pluginSegment(plugin) === opts.segment)
     .filter(({ skill, plugin }) =>
       matches(`${skill.name} ${skill.description ?? ""} ${plugin.displayName}`, terms),
     )

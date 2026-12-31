@@ -70,6 +70,12 @@ import type { InstalledPluginRecord, PluginOwner } from "../plugins/installed/re
 import { textContent } from "../run/content-helpers.ts";
 import type { ToolResult } from "../run/types.ts";
 import type { Runtime } from "../runtime/runtime.ts";
+import {
+  type ConnectorOverlayInfo,
+  listConnectorOverlays,
+} from "../skills/connector-skill-store.ts";
+import { resolveLoadingMechanism } from "../skills/loading.ts";
+import { loadManagedPoolSkills, managedSkillRoots } from "../skills/managed-skills.ts";
 import { canonicalJson } from "../util/jcs.ts";
 import { validateAdditionalAuthorizationParams } from "../util/oauth-params.ts";
 import { splitInnerToolName } from "../util/tool-name.ts";
@@ -94,7 +100,12 @@ import {
   uninstallPlugin,
   updatePlugin,
 } from "./plugin-install.ts";
-import { accountOf, type PluginDisplay, projectPlugins } from "./plugin-listing.ts";
+import {
+  accountOf,
+  type PluginDisplay,
+  type PoolSkillFacts,
+  projectPlugins,
+} from "./plugin-listing.ts";
 import { createSsrfGuardedFetch } from "./ssrf-guarded-fetch.ts";
 import type { Tool, ToolSource } from "./types.ts";
 import { WORKSPACE_OPTIONAL_META } from "./workspace-optional.ts";
@@ -851,18 +862,63 @@ async function handleListPlugins(
     workspace: workspace.map((c) => ({ ...c, description: c.catalog?.description })),
     personal: personal.map((c) => ({ ...c, ...deriveConnectorStatus({ state: c.state }) })),
     overlays: ctx.runtime.listConnectorOverlays(wsId),
+    personalOverlays: personalOverlayFacts(ctx, callerId, wsId, personal),
     published,
+    workspacePool: poolSkillFacts(ctx, { kind: "workspace", wsId }, workspaceRecords),
+    personalPool: poolSkillFacts(ctx, { kind: "person", userId: callerId }, personalRecords),
     placements: ctx.runtime.getPlacementRegistry().forWorkspace(wsId),
   });
-  const lines = output.plugins.map(
-    (p) =>
-      `- ${p.displayName} (${p.owner.kind}${p.owner.kind === "person" && !p.granted ? ", not granted here" : ""}; ${p.servers.map((s) => s.status).join(", ")})`,
-  );
+  const lines = output.plugins.map((p) => {
+    const here = p.owner.kind === "person" && !p.granted ? ", not granted here" : "";
+    const state = p.servers.length > 0 ? p.servers.map((s) => s.status).join(", ") : "skills only";
+    return `- ${p.displayName} (${p.owner.kind}${here}; ${state})`;
+  });
   return {
     content: textContent(lines.length ? lines.join("\n") : "No plugins in this workspace."),
     structuredContent: output,
     isError: false,
   };
+}
+
+/**
+ * A person's own connections' bound skills as their store holds them. Not read
+ * unless one of their connections is granted to `wsId`: a bound skill is
+ * listed only for a connection granted here.
+ */
+function personalOverlayFacts(
+  ctx: ManageConnectorsContext,
+  userId: string,
+  wsId: string,
+  personal: ReadonlyArray<{ grantedWorkspaces: readonly string[] }>,
+): ConnectorOverlayInfo[] {
+  if (!personal.some((c) => c.grantedWorkspaces.includes(wsId))) return [];
+  const { connectorSkills } = managedSkillRoots(ctx.runtime.getWorkDir(), {
+    kind: "person",
+    userId,
+  });
+  return listConnectorOverlays(connectorSkills);
+}
+
+/**
+ * An owner's unbound managed skills as their pool holds them: what the listing
+ * says of the skills `records` name, by the loading rule `skills__list` uses.
+ * Not read when no record names a skill.
+ */
+function poolSkillFacts(
+  ctx: ManageConnectorsContext,
+  owner: PluginOwner,
+  records: readonly InstalledPluginRecord[],
+): PoolSkillFacts[] {
+  if (!records.some((r) => r.skills.length > 0)) return [];
+  const { pluginSkills } = managedSkillRoots(ctx.runtime.getWorkDir(), owner);
+  return loadManagedPoolSkills(pluginSkills).map((s) => ({
+    name: s.manifest.name,
+    ...(s.manifest.description ? { description: s.manifest.description } : {}),
+    ...(s.sourcePath ? { id: s.sourcePath } : {}),
+    mechanism: resolveLoadingMechanism(s.manifest),
+    ...(s.manifest.toolAffinity ? { toolAffinity: s.manifest.toolAffinity } : {}),
+    ...(s.manifest.triggers ? { triggers: s.manifest.triggers } : {}),
+  }));
 }
 
 /**

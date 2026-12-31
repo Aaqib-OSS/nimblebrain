@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { loadAppFrame } from "../../../test/app-frame";
 import { APP_FRAME_PATH, appWindowOf, buildCSP, createAppIframe, onAppMessage } from "../iframe.ts";
 
@@ -17,6 +17,45 @@ describe("createAppIframe sandbox", () => {
 
   test("still grants allow-scripts (the app is an interactive UI)", () => {
     expect(sandboxTokens()).toContain("allow-scripts");
+  });
+
+  // Without allow-forms the browser drops a submit before the app's handler runs, so
+  // Save does nothing. With it, only form-action keeps the form's data in the frame.
+  test("grants allow-forms, and the policy refuses every form target", () => {
+    expect(sandboxTokens()).toContain("allow-forms");
+    expect(buildCSP()).toContain("form-action 'none'");
+  });
+});
+
+describe("createAppIframe puts the policy on the frame page", () => {
+  // The app's frame inherits what is on the page when it is attached, so the policy has to
+  // come first, and it has to be there whatever the app's document looks like.
+  const meta = '<meta http-equiv="Content-Security-Policy" content="default-src *">';
+  test.each([
+    ["a plain document", "<html><head></head><body></body></html>"],
+    ["a fragment", "<p>hi</p>"],
+    ["a policy of its own in the body", `<html><head></head><body>${meta}</body></html>`],
+    ["a comment before its head", `<html><!-- <head>${meta} --><head></head></html>`],
+  ])("before the app's frame is attached, for %s", (_name, html) => {
+    const options = { connectDomains: ["https://api.example.com"], remoteImages: false };
+    const atAttach: (string | null | undefined)[] = [];
+    const attach = Element.prototype.replaceChildren;
+    const spy = spyOn(Element.prototype, "replaceChildren").mockImplementation(function (
+      this: Element,
+      ...nodes: (Node | string)[]
+    ) {
+      const policy = this.ownerDocument.head.querySelector(
+        'meta[http-equiv="Content-Security-Policy"]',
+      );
+      atAttach.push(policy?.getAttribute("content"));
+      attach.apply(this, nodes);
+    });
+    try {
+      loadAppFrame(createAppIframe(html, "test-app", options), { postMessage() {} });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(atAttach).toEqual([buildCSP(options)]);
   });
 });
 

@@ -73,6 +73,7 @@ import {
   readArtifact,
 } from "../plugins/installed/artifact.ts";
 import {
+  boundConnectorOf,
   connectionOf,
   type InstalledPluginRecord,
   type InstalledPluginSkill,
@@ -133,6 +134,23 @@ function ownerFields(owner: PluginOwner): Record<string, unknown> {
   return owner.kind === "workspace"
     ? { scope: "workspace", wsId: owner.wsId }
     : { scope: "identity" };
+}
+
+/**
+ * Re-derive live workspace connector UI placements after a plugin record
+ * changes, so `instance.ui`, `PlacementRegistry`, and open web shells
+ * (`placements.changed`) reflect the new record immediately without a restart.
+ */
+async function reconcileWorkspaceUi(runtime: Runtime, owner: PluginOwner): Promise<void> {
+  if (owner.kind !== "workspace") return;
+  try {
+    await runtime.reconcileCatalogUi(owner.wsId);
+  } catch (err) {
+    log.warn("[plugins] workspace UI reconcile failed", {
+      wsId: owner.wsId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 /** The policy of the configured catalog named `catalog`, or null when none is configured. */
@@ -305,9 +323,7 @@ export function materializeSkills(
 function removeSkills(runtime: Runtime, owner: PluginOwner, record: InstalledPluginRecord): void {
   const roots = managedSkillRoots(runtime.getWorkDir(), owner);
   for (const skill of record.skills) {
-    const connector = skill.server
-      ? record.connectors.find((c) => c.key === skill.server)
-      : undefined;
+    const connector = boundConnectorOf(record, skill);
     try {
       removeManagedSkill({
         roots,
@@ -391,6 +407,7 @@ async function installPluginNow(
     required: requiredFor(ctx.runtime, owner, entry),
   });
   await store.put(owner, record);
+  await reconcileWorkspaceUi(ctx.runtime, owner);
 
   const alreadyInstalled = !!prior && connected.connected.every((c) => c.alreadyInstalled);
   return installedResult(owner, address, digest, connected.connected, skills, alreadyInstalled);
@@ -536,6 +553,7 @@ async function uninstallPluginNow(
   );
   if ("isError" in released) return released;
   await store.remove(owner, address);
+  await reconcileWorkspaceUi(ctx.runtime, owner);
 
   const parts = [`Uninstalled ${address}.`, ...released.reports.map(reportText)];
   if (released.kept.length > 0) {
@@ -629,6 +647,7 @@ async function updatePluginNow(
       required: requiredFor(ctx.runtime, owner, entry),
     }),
   );
+  await reconcileWorkspaceUi(ctx.runtime, owner);
   return {
     content: textContent(`Updated ${address} to ${digest}.${reconnectedNote(connected.connected)}`),
     structuredContent: {

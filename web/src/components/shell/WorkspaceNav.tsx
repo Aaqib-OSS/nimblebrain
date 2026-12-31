@@ -6,7 +6,8 @@
 // another workspace's is to switch to it (WorkspaceSwitcher, above this).
 //
 // Order: Overview, the identity views (Conversations / Scheduled / Files),
-// Plugins (what the agent can do here), Skills (what it is taught), then APPS (People, Tasks, … — the viewer's pinned apps first, then the
+// Plugins (what the agent can do here and what it is taught: its connectors
+// and skills), then APPS (People, Tasks, … — the viewer's pinned apps first, then the
 // rest; every app, since the sidebar is the only place that lists them). Each
 // routes into `/w/<slug>/…`. An app that places several views is one entry; while it
 // is open its views list beneath it. The inbox is not here: it is the top
@@ -26,7 +27,7 @@
 // ---------------------------------------------------------------------------
 
 import { Menu } from "@base-ui/react/menu";
-import { Check, GraduationCap, LayoutGrid, Pin, Puzzle } from "lucide-react";
+import { Check, LayoutGrid, Pin, Puzzle } from "lucide-react";
 import { useMemo } from "react";
 import { Link, NavLink, useLocation } from "react-router-dom";
 import { usePluginUpdates } from "../../context/PluginUpdatesContext";
@@ -127,12 +128,6 @@ function WorkspaceViews({
         collapsed={collapsed}
         updateCount={pluginUpdates.length}
         updateNames={pluginUpdates.map((p) => p.displayName)}
-      />
-      <ViewLink
-        to={`/w/${slug}/skills`}
-        icon={GraduationCap}
-        label="Skills"
-        collapsed={collapsed}
       />
 
       {apps.length > 0 &&
@@ -494,23 +489,24 @@ function AppLink({
   return (
     <div className="group/app relative">
       {link}
-      <button
-        type="button"
-        onClick={onTogglePin}
-        aria-label={pinned ? `Unpin ${label}` : `Pin ${label} to the top`}
-        aria-pressed={pinned}
-        title={pinned ? "Unpin" : "Pin to top"}
-        data-testid="sidebar-workspace-app-pin"
-        data-app-route={serverName}
-        className={cn(
-          "absolute top-1/2 right-1 -translate-y-1/2 rounded-xs p-1 transition-opacity",
-          "hover:bg-sidebar-foreground/10 hover:text-foreground",
-          "focus-visible:opacity-100 group-hover/app:opacity-100 [@media(pointer:coarse)]:opacity-100",
-          pinned ? "opacity-60" : "opacity-0",
-        )}
-      >
-        <Pin className={cn("size-3", pinned && "fill-current")} aria-hidden="true" />
-      </button>
+      <Tooltip label={pinned ? "Unpin" : "Pin to top"} side="right">
+        <button
+          type="button"
+          onClick={onTogglePin}
+          aria-label={pinned ? `Unpin ${label}` : `Pin ${label} to the top`}
+          aria-pressed={pinned}
+          data-testid="sidebar-workspace-app-pin"
+          data-app-route={serverName}
+          className={cn(
+            "absolute top-1/2 right-1 -translate-y-1/2 rounded-xs p-1 transition-opacity",
+            "hover:bg-sidebar-foreground/10 hover:text-foreground",
+            "focus-visible:opacity-100 group-hover/app:opacity-100 [@media(pointer:coarse)]:opacity-100",
+            pinned ? "opacity-60" : "opacity-0",
+          )}
+        >
+          <Pin className={cn("size-3", pinned && "fill-current")} aria-hidden="true" />
+        </button>
+      </Tooltip>
     </div>
   );
 }

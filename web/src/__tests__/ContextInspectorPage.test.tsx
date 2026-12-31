@@ -207,7 +207,7 @@ describe("ContextInspectorPage", () => {
     // Composition layers. File-backed skills are named by their skill (not the
     // generic kind, and not the raw path), with the kind as a muted descriptor.
     expect(text).toContain("Identity (default)");
-    expect(text).toContain("voice-and-tone"); // the skill's name, from its file
+    expect(text).toContain("Voice and tone"); // the skill's name, from its file
     expect(text).toContain("User context skill"); // the kind, as a descriptor
     expect(text).not.toContain("/workspaces/tenant-a"); // raw path is never shown
     expect(text).toContain("Layer-3 skills");
@@ -216,6 +216,19 @@ describe("ContextInspectorPage", () => {
 
     // The first layer auto-expands to its composed body.
     expect(text).toContain("You are a helpful assistant powered by NimbleBrain.");
+  });
+
+  test("Manage skills opens the Skills tab of the workspace's Plugins", async () => {
+    const { container } = renderPage();
+    await waitFor(() =>
+      expect(container.textContent).toContain(
+        "You are a helpful assistant powered by NimbleBrain.",
+      ),
+    );
+    const link = Array.from(container.getElementsByTagName("a")).find((a) =>
+      a.textContent?.includes("Manage skills"),
+    );
+    expect(link?.getAttribute("href")).toBe("/w/000d299235755008/plugins/skills");
   });
 
   test("expands a layer to its composed body, and collapses on a second click", async () => {

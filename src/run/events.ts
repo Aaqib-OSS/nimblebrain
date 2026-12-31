@@ -168,7 +168,7 @@ export const ConnectorSkillInjectedPayload = Type.Object({
   runId: Type.String(),
   /** The connector tool call that triggered the surfacing (e.g. `gmail__send`). */
   toolName: Type.String(),
-  /** The overlay's skill name (matches the materialized manifest `name`). */
+  /** The skill's name in the run (`ConnectorSkillCandidate.name`), not always its manifest's. */
   skillName: Type.String(),
   /** The overlay body (markdown), surfaced verbatim into history. */
   skillBody: Type.String(),
@@ -525,7 +525,7 @@ export const ConnectorUninstalledPayload = Type.Object({
 });
 export type ConnectorUninstalledPayload = Static<typeof ConnectorUninstalledPayload>;
 
-/** A workspace's UI placements changed outside an install or uninstall (a catalog refresh). */
+/** A workspace's UI placements changed outside a connector install or uninstall (a catalog refresh or an installed plugin's record change). */
 export const PlacementsChangedPayload = Type.Object({
   wsId: Type.String(),
 });
