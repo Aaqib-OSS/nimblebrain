@@ -1,4 +1,6 @@
 import type { Plugin, PluginSkill } from "../_generated/platform-schemas/plugins";
+import type { KeptConnectionChanges } from "../api/client";
+import type { Notice } from "../components/notices";
 
 /**
  * A plugin's page, `/w/<slug>/plugins/<ref>`. The ref is the listing's `id`,
@@ -77,6 +79,67 @@ export function isActionableUpdate(plugin: Plugin, canManage: boolean): boolean 
 export function reconnectedSignInNote(reconnected?: readonly string[]): string | undefined {
   if (!reconnected || reconnected.length === 0) return undefined;
   return `${reconnected.join(", ")} ${reconnected.length === 1 ? "uses" : "use"} updated connection settings — sign in again to reconnect.`;
+}
+
+/**
+ * The notice a removal raises when a connection it left in place needs the
+ * person: to sign in again, or to fix what could not be applied. Null when it
+ * left nothing to do.
+ */
+export function removalNotice(displayName: string, changes: KeptConnectionChanges): Notice | null {
+  const signIn = reconnectedSignInNote(changes.reconnectedConnectors);
+  const description = [signIn, changes.warning].filter(Boolean).join(" ");
+  return description
+    ? { level: "warning", title: `${displayName} was removed`, description }
+    : null;
+}
+
+/** The connections removing a plugin leaves in place, and the sentence that says so. */
+export interface KeptConnections {
+  serverNames: string[];
+  /** The plugin has no connection that goes with it. */
+  all: boolean;
+  note: string;
+}
+
+/**
+ * The plugin's connections another plugin of the same owner also uses, which
+ * removing it keeps; null when there is none. The other plugin is named by its
+ * address: two plugins with one connection both show as that connection, so
+ * their display names are the same.
+ */
+export function keptConnections(
+  plugin: Plugin,
+  plugins: readonly Plugin[],
+): KeptConnections | null {
+  const others = plugins.filter((p) => p.id !== plugin.id && p.owner.kind === plugin.owner.kind);
+  const uses = (p: Plugin, serverName: string) =>
+    p.servers.some((s) => s.serverName === serverName);
+  const serverNames = plugin.servers
+    .map((s) => s.serverName)
+    .filter((name) => others.some((p) => uses(p, name)));
+  if (serverNames.length === 0) return null;
+  const users = others
+    .filter((p) => serverNames.some((name) => uses(p, name)))
+    .map((p) => p.address ?? p.displayName);
+  const all = serverNames.length === plugin.servers.length;
+  const what = all
+    ? serverNames.length === 1
+      ? "Its connection stays"
+      : "Its connections stay"
+    : `${serverNames.join(", ")} ${serverNames.length === 1 ? "stays" : "stay"}`;
+  const because = `${users.join(" and ")} ${users.length === 1 ? "uses" : "use"}`;
+  return {
+    serverNames,
+    all,
+    note: `${what}, because ${because} ${serverNames.length === 1 ? "it" : "them"} too.`,
+  };
+}
+
+/** The plugin's connections that go with it: those `keptConnections` does not keep. */
+export function leavingConnections(plugin: Plugin, plugins: readonly Plugin[]): string[] {
+  const kept = keptConnections(plugin, plugins)?.serverNames ?? [];
+  return plugin.servers.map((s) => s.serverName).filter((name) => !kept.includes(name));
 }
 
 /** A skill's scope as it appears in its page's URL: the tiers a person authors in. */

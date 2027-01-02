@@ -989,6 +989,20 @@ export async function revokeConnector(serverName: string, wsId: string): Promise
 }
 
 /**
+ * Turn the caller's own plugin at `address` on or off in `wsId`, for one that
+ * has no connection: it brings only skills, so there is no connector to grant.
+ */
+export async function setPluginOn(address: string, wsId: string, on: boolean): Promise<void> {
+  const action = on ? "grant_connector" : "revoke_connector";
+  const result = await callToolWithoutWorkspace("nb", "manage_connectors", {
+    action,
+    address,
+    wsId,
+  });
+  unwrapStructured(result, action);
+}
+
+/**
  * Sign a PERSONAL connector out and keep it: deletes the identity credentials
  * and ends its live connection. The install, every workspace it is on in, and
  * its tool permissions stay, so Connect signs it back in.
@@ -1040,6 +1054,22 @@ export async function disconnectConnector(
   return unwrapStructured(result, "disconnect");
 }
 
+/** What an uninstall did with the stored secrets its connections declare. */
+export interface RemovedSecrets {
+  deletedSecretKeys?: string[];
+  failedSecretKeys?: string[];
+  retainedSecretKeys?: string[];
+  secretDeleteError?: string;
+}
+
+/** What removing a plugin did to the connections it left in place. */
+export interface KeptConnectionChanges {
+  /** Moved to the remaining plugin's settings, so each has to be signed in to again. */
+  reconnectedConnectors?: string[];
+  /** Why one could not move to them, or did not start on them, and what to do. */
+  warning?: string;
+}
+
 /**
  * Remove a workspace connector (the `uninstall` action) — works for any
  * connector type. For OAuth connectors, revokes tokens upstream first; for local
@@ -1059,15 +1089,7 @@ export async function disconnectConnector(
 export async function uninstallConnector(
   serverName: string,
   scope: "workspace",
-): Promise<{
-  ok: boolean;
-  scope: "workspace";
-  serverName: string;
-  deletedSecretKeys?: string[];
-  failedSecretKeys?: string[];
-  retainedSecretKeys?: string[];
-  secretDeleteError?: string;
-}> {
+): Promise<{ ok: boolean; scope: "workspace"; serverName: string } & RemovedSecrets> {
   const result = await callTool("nb", "manage_connectors", {
     action: "uninstall",
     serverName,
@@ -1078,19 +1100,29 @@ export async function uninstallConnector(
 
 /**
  * Remove a catalog plugin by its address (`uninstall`): everything its record
- * lists goes, its connections and its skills. For a plugin with no server,
- * which no connector's uninstall reaches. A workspace plugin is removed in
- * `workspaceId`; a person's own plugin from their identity.
+ * lists goes, its connections and its skills, except a connection another
+ * installed plugin uses. The address says which of those plugins goes; the
+ * connection's name cannot, and the server refuses it. A workspace plugin is
+ * removed in `workspaceId`; a person's own plugin from their identity.
+ *
+ * `leaving` is the connections the person was told will go. The server removes
+ * nothing, and this throws, when the removal would take any other.
  */
 export async function uninstallPlugin(
   address: string,
   owner: "workspace" | "person",
   workspaceId: string,
-): Promise<{ ok: boolean }> {
+  leaving: readonly string[],
+): Promise<{ ok: boolean } & RemovedSecrets & KeptConnectionChanges> {
   const result = await callTool(
     "nb",
     "manage_connectors",
-    { action: "uninstall", address, ...(owner === "person" ? { scope: "identity" } : {}) },
+    {
+      action: "uninstall",
+      address,
+      confirmedConnectors: leaving,
+      ...(owner === "person" ? { scope: "identity" } : {}),
+    },
     { workspaceId },
   );
   return unwrapStructured(result, "uninstall");
@@ -1412,9 +1444,7 @@ export async function tryBootstrap(): Promise<BootstrapResponse | null> {
  * said nothing about whether anyone is signed in.
  */
 export type BootstrapProbe =
-  | { kind: "signedIn"; data: BootstrapResponse }
-  | { kind: "signedOut" }
-  | { kind: "unavailable" };
+  { kind: "signedIn"; data: BootstrapResponse } | { kind: "signedOut" } | { kind: "unavailable" };
 
 export async function probeBootstrap(): Promise<BootstrapProbe> {
   try {

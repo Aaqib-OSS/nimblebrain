@@ -27,6 +27,7 @@ import { brokeredRef } from "../connectors/runtime/brokered.ts";
 import { WORKSPACE_PRINCIPAL_ID } from "../connectors/runtime/connection.ts";
 import { sanitizePlacements } from "../connectors/runtime/defaults.ts";
 import { isLoopbackHostname, loopbackDial } from "../connectors/runtime/host-loopback.ts";
+import { transportOptionsFrom } from "../connectors/runtime/in-band-auth-errors.ts";
 import {
   InstanceOAuthClientRefusedError,
   isInstanceOAuthClientDeclared,
@@ -66,7 +67,11 @@ import type { RequirementCases } from "../permissions/kernel-requirement.ts";
 import type { PermissionOwner, ToolPolicy } from "../permissions/permission-store.ts";
 import type { PluginAccount, PluginsListOutput } from "../platform/schemas/plugins.ts";
 import { ArtifactError, obtainArtifact, readArtifact } from "../plugins/installed/artifact.ts";
-import type { InstalledPluginRecord, PluginOwner } from "../plugins/installed/record.ts";
+import {
+  connectionOf,
+  type InstalledPluginRecord,
+  type PluginOwner,
+} from "../plugins/installed/record.ts";
 import { textContent } from "../run/content-helpers.ts";
 import type { ToolResult } from "../run/types.ts";
 import type { Runtime } from "../runtime/runtime.ts";
@@ -91,12 +96,15 @@ import { CREDENTIAL_PROVIDER } from "./credential-transport-credential.ts";
 import type { KernelTool } from "./in-process-app.ts";
 import { hasMcpOAuthTokens, McpOAuthRecords } from "./mcp-oauth-records.ts";
 import { McpSource, REMOTE_TOOL_LIST_MAX_AGE_MS } from "./mcp-source.ts";
+import { setPersonalGrant } from "./personal-grants.ts";
 import {
   type ConnectorOps,
   findListedEntry,
   installPlugin,
   type PluginAct,
   type PluginInstallContext,
+  type Supplied,
+  type Supply,
   uninstallPlugin,
   updatePlugin,
 } from "./plugin-install.ts";
@@ -224,13 +232,7 @@ export interface StatusInputs {
 
 /** The status {@link deriveConnectorStatus} returns. */
 export type ConnectorStatus =
-  | "ready"
-  | "needs_setup"
-  | "not_connected"
-  | "needs_auth"
-  | "connecting"
-  | "failed"
-  | "starting";
+  "ready" | "needs_setup" | "not_connected" | "needs_auth" | "connecting" | "failed" | "starting";
 
 /**
  * Collapse a connector's underlying flags into a generic, type-agnostic
@@ -405,7 +407,13 @@ export function createManageConnectorsTool(ctx: ManageConnectorsContext): Kernel
         address: {
           type: "string",
           description:
-            "A catalog item's address, `name@catalog` (e.g. `notion@nimblebrain`), as Browse lists it. For `install` it may stand in for `entry`; for `uninstall` it removes that plugin and exactly what its install produced; for `update_plugin` (required) it replaces the plugin with what its catalog lists now; for `get_setup` (required) it names the Browse row whose full install action to read; for `set_oauth_client` it names the row whose OAuth client is set, when the client's server is not installed yet. With `scope: \"identity\"` it is the caller's own plugin.",
+            "A catalog item's address, `name@catalog` (e.g. `notion@nimblebrain`), as Browse lists it. For `install` it may stand in for `entry`; for `uninstall` it removes that plugin and exactly what its install produced; for `update_plugin` (required) it replaces the plugin with what its catalog lists now; for `get_setup` (required) it names the Browse row whose full install action to read; for `set_oauth_client` it names the row whose OAuth client is set, when the client's server is not installed yet; for `grant_connector` and `revoke_connector` it stands in for `serverName` to turn one of the caller's own plugins that has no connection (it brings only skills) on or off in `wsId`. With `scope: \"identity\"` it is the caller's own plugin.",
+        },
+        confirmedConnectors: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "For `uninstall` by `address`, optional: the server names of the connections the person was told will be removed. If the removal would take any other, it is refused (`REMOVAL_CHANGED`) and nothing is removed.",
         },
         entry: {
           type: "object",
@@ -415,7 +423,7 @@ export function createManageConnectorsTool(ctx: ManageConnectorsContext): Kernel
         wsId: {
           type: "string",
           description:
-            "Target workspace. For `install`: defaults to the workspace this call is made in (the one its URL names), so omit it to install there; supply it only to install elsewhere. With `scope: \"identity\"`, an explicit `wsId` also grants the new personal connector into that workspace (one where the caller's role holds `workspace:own-connectors`); omitted, nothing is granted. For `grant_connector`: the workspace to grant the caller's personal connector into (one where the caller's role holds `workspace:own-connectors`). For `revoke_connector`: the workspace to revoke the caller's own grant from (any workspace). REQUIRED and explicit for both (never defaulted).",
+            "Target workspace. For `install`: defaults to the workspace this call is made in (the one its URL names), so omit it to install there; supply it only to install elsewhere. With `scope: \"identity\"`, an explicit `wsId` also grants the new personal connector into that workspace (one where the caller's role holds `workspace:own-connectors`); omitted, nothing is granted. For `grant_connector`: the workspace to turn the caller's personal connector, or their own plugin that brings only skills, on in (one where the caller's role holds `workspace:own-connectors`). For `revoke_connector`: the workspace to turn it off in (any workspace). REQUIRED and explicit for both (never defaulted).",
         },
         clientId: {
           type: "string",
@@ -428,7 +436,7 @@ export function createManageConnectorsTool(ctx: ManageConnectorsContext): Kernel
         serverName: {
           type: "string",
           description:
-            "Connector server name (required for disconnect, uninstall, list_tools, get_permissions, set_permissions, set_record_sources, grant_connector, revoke_connector, read_bound_skill).",
+            "Connector server name (required for disconnect, uninstall, list_tools, get_permissions, set_permissions, set_record_sources, read_bound_skill). `grant_connector` and `revoke_connector` take either this, for one of the caller's personal connectors, or `address`, for a plugin of theirs that has no connection.",
         },
         skillName: {
           type: "string",
@@ -562,9 +570,21 @@ export function createManageConnectorsTool(ctx: ManageConnectorsContext): Kernel
         case "list_personal_catalog":
           return handleListPersonalCatalog(ctx, args.callerId);
         case "grant_connector":
-          return handleGrantConnector(ctx, args.callerId, args.serverName, args.grantTargetWsId);
+          return handleGrantConnector(
+            ctx,
+            args.callerId,
+            args.serverName,
+            args.grantTargetWsId,
+            args.address,
+          );
         case "revoke_connector":
-          return handleRevokeConnector(ctx, args.callerId, args.serverName, args.grantTargetWsId);
+          return handleRevokeConnector(
+            ctx,
+            args.callerId,
+            args.serverName,
+            args.grantTargetWsId,
+            args.address,
+          );
         case "set_secret":
           return handleSetSecret(ctx, args.wsId, args.identity, args.key, args.value);
         case "delete_secret":
@@ -638,6 +658,8 @@ interface DispatchArgs {
   entry: unknown;
   /** A catalog item's `name@catalog`, for the plugin actions. */
   address: string;
+  /** For `uninstall` by address: the raw `confirmedConnectors` input (validated by the handler). */
+  confirmedConnectors: unknown;
   installWsId: string | undefined;
   /** Explicit grant/revoke target workspace (input `wsId`, no header fallback). */
   grantTargetWsId: string | null;
@@ -676,6 +698,7 @@ function resolveDispatchArgs(
     sources: input.sources,
     entry: input.entry as unknown,
     address: str(input.address).trim(),
+    confirmedConnectors: input.confirmedConnectors,
     // Default the install target to the request's workspace — the same
     // `ctx.getWorkspaceId()` (the workspace in the request URL) every other
     // action on this tool uses. The web shell installs into the
@@ -1830,6 +1853,10 @@ export function kernelConnectorOps(runtime: Runtime): ConnectorOps {
       if (!ws) return errResult(`Workspace "${owner.wsId}" not found.`);
       return handleInstallRemoteOAuth(ctxFor(owner.wsId), owner.wsId, ws, listing, opts);
     },
+    supply: async (owner, supply) =>
+      owner.kind === "person"
+        ? { reconnected: false }
+        : supplyConnection(ctxFor(owner.wsId), owner, supply),
     disconnect: async (owner, serverName) => {
       if (owner.kind === "person") return personal();
       const ws = await workspace(owner.wsId);
@@ -1881,6 +1908,7 @@ function pluginConnectorOps(ctx: ManageConnectorsContext, identity: UserIdentity
       if (admission) return admission;
       return handleInstallRemoteOAuth(ctx, owner.wsId, ws, listing, opts);
     },
+    supply: (owner, supply) => supplyConnection(ctx, owner, supply),
     disconnect: async (owner, serverName) =>
       owner.kind === "person"
         ? handleUninstallIdentity(ctx, identity, serverName)
@@ -1897,8 +1925,8 @@ function pluginInstallContext(
 
 /**
  * `install` of a catalog item by its address (ADR-0077): the plugin install
- * path, recorded. A personal install with a `wsId` grants each connector it
- * connected there, as a personal connector install does (ADR-0069).
+ * path, recorded. A personal install with a `wsId` turns the plugin on there
+ * (ADR-0069): each connector it connected, or the plugin itself when it has none.
  */
 async function handleInstallPlugin(
   ctx: ManageConnectorsContext,
@@ -1918,8 +1946,12 @@ async function handleInstallPlugin(
   const result = await installPlugin(pluginInstallContext(ctx, identity), owner, address);
   if (result.isError || !target) return result;
   const serverNames = (result.structuredContent?.serverNames as string[] | undefined) ?? [];
-  for (const serverName of serverNames) {
-    await setPersonalGrant(ctx, identity.id, serverName, target.id, true);
+  const subjects =
+    serverNames.length > 0 ? serverNames.map((serverName) => ({ serverName })) : [{ address }];
+  for (const subject of subjects) {
+    const outcome = await setPersonalGrant(ctx.runtime, identity.id, subject, target.id, true);
+    // They left the workspace, or removed it, since: it is off there.
+    if (outcome === "refused") return result;
   }
   return {
     ...result,
@@ -1970,9 +2002,13 @@ async function handlePluginAction(
     address = naming[0] as string;
   }
   const pctx = pluginInstallContext(ctx, args.identity);
-  return action === "update"
-    ? updatePlugin(pctx, owner, address)
-    : uninstallPlugin(pctx, owner, address);
+  if (action === "update") return updatePlugin(pctx, owner, address);
+  const confirmed = args.confirmedConnectors;
+  if (confirmed === undefined) return uninstallPlugin(pctx, owner, address);
+  if (!Array.isArray(confirmed) || !confirmed.every((name) => typeof name === "string")) {
+    return errResult("confirmedConnectors must be a list of server names.");
+  }
+  return uninstallPlugin(pctx, owner, address, { confirmed });
 }
 
 /**
@@ -2103,8 +2139,9 @@ async function handleInstallIdentity(
   const store = new IdentityConnectorStore({ workDir: ctx.runtime.getWorkDir() });
   const existing = await store.get(callerId, serverName);
   if (existing) {
-    const moved = await reconfigureIdentityConnection(ctx, callerId, entry, action, existing, opts);
-    if (moved) return moved;
+    const owner: PluginOwner = { kind: "person", userId: callerId };
+    const supplied = await supplyInstalled(ctx, owner, entry, serverName, opts);
+    if (supplied) return supplied;
     return {
       content: textContent(
         `"${entry.name}" is already a personal connector. Connect it to authenticate.`,
@@ -2194,40 +2231,6 @@ async function identityConnectorRef(
   );
   delete (ref as { oauthScope?: "workspace" }).oauthScope;
   return ref;
-}
-
-/**
- * Move a personal connection to `entry`'s connection settings when they
- * differ (a plugin update whose server record changed): the row is rewritten
- * in place and the connection signed out, so credentials minted for the old
- * settings never reach the new ones. Null when not asked to, for a brokered
- * connection, or when nothing differs.
- */
-async function reconfigureIdentityConnection(
-  ctx: ManageConnectorsContext,
-  callerId: string,
-  entry: CatalogListing,
-  action: RemoteOAuthInstall,
-  existing: ConnectorRef,
-  opts: PluginConnectOptions,
-): Promise<ToolResult | null> {
-  // A brokered connection's endpoint is its broker's session, not the record's.
-  if (!opts.reconfigure || isBrokeredAuthKind(action.auth)) return null;
-  const candidate = await identityConnectorRef(ctx, callerId, entry, action, undefined);
-  if ("__err" in candidate) return errResult(candidate.__err);
-  const previousAction = remoteInstallOf(opts.previous);
-  const previous =
-    opts.previous && previousAction
-      ? await identityConnectorRef(ctx, callerId, opts.previous, previousAction, undefined)
-      : null;
-  const next = owedMove(existing, candidate, previous && !("__err" in previous) ? previous : null);
-  if (!next) return null;
-  // Signed out before the new settings are stored, so an interruption leaves
-  // old or new settings with no credential, never new with old.
-  const workDir = ctx.runtime.getWorkDir();
-  await ctx.runtime.getLifecycle().signOutIdentityConnector(callerId, next.serverName, { workDir });
-  await new IdentityConnectorStore({ workDir }).add(callerId, next);
-  return reconnectedResult(entry.name, next.serverName, { scope: "identity" });
 }
 
 /**
@@ -2563,16 +2566,9 @@ async function handleInstallRemoteOAuth(
 
   // Dedup (which self-heals an orphaned workspace.json entry) short-circuits
   // before any expensive wiring so a re-click doesn't burn a brokered session.
-  const moved = await reconfigureWorkspaceConnection(
-    ctx,
-    wsId,
-    ws,
-    entry,
-    action,
-    serverName,
-    opts,
-  );
-  if (moved) return moved;
+  const owner: PluginOwner = { kind: "workspace", wsId };
+  const supplied = await supplyInstalled(ctx, owner, entry, serverName, opts);
+  if (supplied) return supplied;
   const dupResult = await handleDuplicateInstall(ctx, wsId, ws, entry, action, serverName, trusted);
   if (dupResult) return dupResult;
 
@@ -3262,25 +3258,18 @@ export function installedProviderAuth(providerAuth: {
 
 /** How a plugin install connects one server (`ConnectorOps.connect`). */
 interface PluginConnectOptions {
-  /** The plugin's address, stamped on a connection this install creates (`ConnectorRef.installedBy`). */
+  /** The plugin's address, stamped on a connection this install creates. */
   installedBy?: string;
   /**
-   * The plugin supplies this server's record and is being updated: an
-   * existing connection is moved to the record's connection settings.
+   * The plugin supplies this server's record and is being updated: an existing
+   * connection is moved to what the record says now (`supplyConnection`).
    */
-  reconfigure?: boolean;
-  /**
-   * The server's listing as the plugin's current record projects it. When its
-   * settings differ from the update's, the move is owed even where the stored
-   * ref already matches (an update that stopped before its record), so a retry
-   * repeats the sign-out and reports it.
-   */
-  previous?: CatalogListing;
+  supply?: Supply;
 }
 
-/** The `installedBy` mark a plugin install puts on a connection it creates. */
-function provenance(opts: PluginConnectOptions): Pick<ConnectorRef, "installedBy"> {
-  return opts.installedBy ? { installedBy: opts.installedBy } : {};
+/** The marks a plugin install puts on a connection it creates: it made it, and supplies it. */
+function provenance(opts: PluginConnectOptions): Pick<ConnectorRef, "installedBy" | "suppliedBy"> {
+  return opts.installedBy ? { installedBy: opts.installedBy, suppliedBy: opts.installedBy } : {};
 }
 
 /** The ref fields that say how a connection is reached and signed in to. */
@@ -3293,120 +3282,335 @@ const CONNECTION_FIELDS = [
   "headlessAuthProbe",
 ] as const satisfies ReadonlyArray<keyof ConnectorRef>;
 
-/**
- * `existing` with `candidate`'s connection settings, or null when they are the
- * same. Everything else on the ref (its record sources, skills lock,
- * provenance) stays. Any change here needs a new sign-in: credentials were
- * minted for the endpoint, client and scopes they were granted against.
- */
-function reconnectedRef(existing: ConnectorRef, candidate: ConnectorRef): ConnectorRef | null {
+/** Whether two refs reach and sign in to different things, so one's sign-in is no good for the other. */
+function signInDiffers(a: ConnectorRef, b: ConnectorRef): boolean {
   const pick = (ref: ConnectorRef) =>
     Object.fromEntries(CONNECTION_FIELDS.map((k) => [k, ref[k] ?? null]));
-  if (canonicalJson(pick(existing)) === canonicalJson(pick(candidate))) return null;
-  const next: ConnectorRef = { ...existing };
-  for (const key of CONNECTION_FIELDS) {
-    if (candidate[key] === undefined) delete next[key];
-    else Object.assign(next, { [key]: candidate[key] });
-  }
-  return next;
+  return canonicalJson(pick(a)) !== canonicalJson(pick(b));
 }
 
 /**
- * The ref to move `existing` to, or null when no move is owed: the stored
- * settings differ from `candidate`'s, or the plugin's previous record
- * (`previous`, its projected ref) does, which a stopped update leaves behind
- * once it has stored the new settings.
+ * What a running connection takes from its server record besides what its ref
+ * stores: read when its source is built, so a change reaches it only through a
+ * new one. A minted credential's audience and scope, the rejection text, and
+ * whether a request without a token may be sent.
  */
-function owedMove(
-  existing: ConnectorRef,
-  candidate: ConnectorRef,
-  previous: ConnectorRef | null,
-): ConnectorRef | null {
-  const next = reconnectedRef(existing, candidate);
-  if (next) return next;
-  return previous && reconnectedRef(previous, candidate) ? { ...existing } : null;
+function sourceSettings(ref: ConnectorRef, server: ServerDetail | null | undefined): string {
+  const entry = (server && serverDetailToCatalogEntry(server)) || undefined;
+  const { catalogId: _, ...options } = transportOptionsFrom(ref, entry);
+  return canonicalJson({
+    options,
+    providerAuth: entry?.auth === "provider" ? (entry.providerAuth ?? null) : null,
+  });
 }
 
 /** `listing`'s remote install, when it validates as one. */
-function remoteInstallOf(listing: CatalogListing | undefined): RemoteOAuthInstall | null {
+function remoteInstallOf(listing: CatalogListing | null): RemoteOAuthInstall | null {
   if (listing?.install.kind !== "remote-oauth") return null;
   const validated = validateRemoteOAuthInstall(listing, listing.install);
   return "error" in validated ? null : validated.action;
 }
 
-function reconnectedResult(
-  name: string,
+/**
+ * The ref a connection has on `server`'s record: `existing` with the record's
+ * connection settings. Null when a broker's session holds them instead, which
+ * stays as it is. `blocked` says the two sign in through different services,
+ * which no rewrite can bridge; `__err` that the record cannot be applied yet.
+ *
+ * A client the instance's operator declared is named without asking whether
+ * the catalogs publish this URL now. Every sign-in asks that
+ * (`resolveInstanceOAuthClient`), and while two plugins are listed at
+ * different URLs the answer is no, whichever URL is stored.
+ */
+async function refOnRecord(
+  ctx: ManageConnectorsContext,
+  owner: PluginOwner,
+  existing: ConnectorRef,
+  listing: CatalogListing | null,
+  action: RemoteOAuthInstall | null,
+): Promise<{ ref: ConnectorRef | null } | { blocked: string } | { __err: string }> {
+  if (!listing || !action) return { __err: "its server record is not installable." };
+  const broker = brokeredRef(existing)?.provider;
+  if (broker || isBrokeredAuthKind(action.auth)) {
+    return broker === action.auth
+      ? { ref: null }
+      : { blocked: "they sign in through a different service." };
+  }
+  let client: OAuthClientConfig | undefined;
+  if (action.auth === "static") {
+    const own = await supplyClient(ctx, owner, listing, action);
+    if ("__err" in own) return own;
+    client = own;
+  }
+  const settings = buildRemoteConnectorRef(
+    action,
+    existing.serverName,
+    undefined,
+    undefined,
+    client,
+  );
+  const ref: ConnectorRef = { ...existing };
+  for (const key of CONNECTION_FIELDS) {
+    if (settings[key] === undefined) delete ref[key];
+    else Object.assign(ref, { [key]: settings[key] });
+  }
+  return { ref };
+}
+
+/** The OAuth client a static record signs in with: the instance's, else the workspace's own. */
+async function supplyClient(
+  ctx: ManageConnectorsContext,
+  owner: PluginOwner,
+  listing: CatalogListing,
+  action: RemoteOAuthInstall,
+): Promise<OAuthClientConfig | { __err: string }> {
+  if (isInstanceOAuthClientDeclared(listing.id)) return { instanceClient: listing.id };
+  if (owner.kind === "person") return { __err: `"${listing.name}" has no instance OAuth client.` };
+  const ws = await ctx.runtime.getWorkspaceStore().get(owner.wsId);
+  if (!ws) return { __err: `Workspace "${owner.wsId}" not found.` };
+  return loadStaticOAuthClient(ctx, owner.wsId, ws, listing, action);
+}
+
+/**
+ * Put an existing connection on a plugin's server record: the one place a
+ * connection's settings follow a record, for an update of the plugin that
+ * supplies it and for a plugin that takes over supplying it. The connection
+ * says from then on that this plugin supplies it.
+ *
+ * - Settings its sign-in depends on changed (`signInDiffers`): it is signed out
+ *   first, then the new settings are stored, so an interruption never leaves
+ *   new settings beside the old credentials.
+ * - Only what its source reads from the record changed (`sourceSettings`): the
+ *   source is built again and the sign-in stays, unless the record now requires
+ *   one and there is none. Stopped partway, the connection names its old
+ *   supplier again, so a retry does all of it.
+ *
+ * Either way a connection nobody signs in to starts again at once. The
+ * connector list must already answer with `server`: the ref names its supplier,
+ * and an update runs inside `withPendingServerRecords`.
+ */
+async function supplyConnection(
+  ctx: ManageConnectorsContext,
+  owner: PluginOwner,
+  supply: Supply,
+): Promise<Supplied> {
+  const { address, server, previous } = supply;
+  const serverName = slugifyServerName(server.name);
+  const existing = await storedConnector(ctx, owner, serverName);
+  if (!existing) return { reconnected: false };
+  const listing = projectServerDetailToCatalogListing(server);
+  const action = remoteInstallOf(listing);
+  const on = await refOnRecord(ctx, owner, existing, listing, action);
+  if ("__err" in on) return { reconnected: false, refused: on.__err };
+  if ("blocked" in on) return { reconnected: false, blocked: on.blocked };
+  const next: ConnectorRef = { ...(on.ref ?? existing), suppliedBy: address };
+
+  if (on.ref && signInDiffers(existing, next)) {
+    await signOutOnto(ctx, owner, next);
+    return startWithoutSignIn(ctx, owner, next, listing, action);
+  }
+  const store = async (ref: ConnectorRef) => {
+    if (existing.suppliedBy !== address) await storeConnector(ctx, owner, ref);
+    if (owner.kind === "workspace") {
+      await ctx.runtime.getLifecycle().adoptStoredRef(serverName, owner.wsId, ref);
+    }
+  };
+  try {
+    await store(next);
+    if (!on.ref || !previous) return { reconnected: false };
+    return await supplyInPlace(ctx, owner, next, supply, previous);
+  } catch (err) {
+    // Naming the new supplier says this is done, and a retry would skip it
+    // while the old source may still run on the old settings.
+    await store(existing);
+    throw err;
+  }
+}
+
+/**
+ * The rest of `supplyConnection` where the stored settings are the record's
+ * already: what changed since `previous` and is not on the ref.
+ */
+async function supplyInPlace(
+  ctx: ManageConnectorsContext,
+  owner: PluginOwner,
+  ref: ConnectorRef,
+  { server }: Supply,
+  previous: ServerDetail,
+): Promise<Supplied> {
+  const listing = projectServerDetailToCatalogListing(server);
+  const action = remoteInstallOf(listing);
+  const was = projectServerDetailToCatalogListing(previous);
+  const before = await refOnRecord(ctx, owner, ref, was, remoteInstallOf(was));
+  // A stopped run of this already signed it out and stored these settings.
+  const moved = "ref" in before && !!before.ref && signInDiffers(before.ref, ref);
+  // A personal source also carries the catalog id its usage is recorded under;
+  // a workspace connection's is on its instance (`adoptStoredRef`).
+  const renamed = owner.kind === "person" && previous.name !== server.name;
+  const restart = renamed || sourceSettings(ref, previous) !== sourceSettings(ref, server);
+  if (!moved && !restart) return { reconnected: false };
+  if (action?.auth === "provider") return startWithoutSignIn(ctx, owner, ref, listing, action);
+  const signedIn = await hasMcpOAuthTokens(recordsOwnerOf(owner), ref.serverName);
+  const rebuilt: Supplied = restart
+    ? await rebuildSource(ctx, owner, ref, server, signedIn)
+    : { reconnected: false };
+  return { ...rebuilt, reconnected: rebuilt.reconnected || (moved && !signedIn) };
+}
+
+/** Build a running connection's source again on settings its sign-in is still good for. */
+async function rebuildSource(
+  ctx: ManageConnectorsContext,
+  owner: PluginOwner,
+  ref: ConnectorRef,
+  server: ServerDetail,
+  signedIn: boolean,
+): Promise<Supplied> {
+  const lifecycle = ctx.runtime.getLifecycle();
+  const { serverName } = ref;
+  const needsSignIn =
+    transportOptionsFrom(ref, serverDetailToCatalogEntry(server) ?? undefined).requireCredential ===
+      true && !signedIn;
+  if (owner.kind === "person") {
+    const ran = await lifecycle.dropIdentityConnectorSource(owner.userId, serverName);
+    return { reconnected: ran && needsSignIn };
+  }
+  const registry = ctx.runtime.getRegistryForWorkspace(owner.wsId);
+  const ran = registry.hasSource(serverName) || registry.isStarting(serverName);
+  const connections = lifecycle.getInstance(serverName, owner.wsId)?.connections;
+  // One whose credential was rejected already waits for a Reconnect, and keeps
+  // saying so: signing it out would make it read as never connected.
+  const lost = connections?.get(WORKSPACE_PRINCIPAL_ID)?.state === "reauth_required";
+  if (needsSignIn && !lost) {
+    if (ran) await lifecycle.replaceConnectionRef(serverName, owner.wsId, ref);
+    return { reconnected: ran };
+  }
+  const warning = await lifecycle.rebuildConnectionSource(
+    serverName,
+    owner.wsId,
+    ctx.runtime.getWorkDir(),
+  );
+  return { reconnected: ran && needsSignIn, ...(warning ? { warning } : {}) };
+}
+
+/**
+ * Start a connection that carries its own credential, or say that one a person
+ * signs in to needs them to. A source still running goes first: a live one
+ * keeps its name.
+ */
+async function startWithoutSignIn(
+  ctx: ManageConnectorsContext,
+  owner: PluginOwner,
+  ref: ConnectorRef,
+  listing: CatalogListing | null,
+  action: RemoteOAuthInstall | null,
+): Promise<Supplied> {
+  if (owner.kind === "person" || action?.auth !== "provider" || !listing) {
+    return { reconnected: true };
+  }
+  const registry = ctx.runtime.getRegistryForWorkspace(owner.wsId);
+  await registry.removeSource(ref.serverName);
+  const warning = await eagerStartRemoteSource(ctx, ref, registry, owner.wsId, listing, action);
+  return { reconnected: false, ...(warning ? { warning } : {}) };
+}
+
+/** The credential-store owner of a plugin owner's connections. */
+function recordsOwnerOf(owner: PluginOwner): ConnectorOwner {
+  return owner.kind === "person"
+    ? { type: "user", userId: owner.userId }
+    : { type: "workspace", wsId: owner.wsId };
+}
+
+/** The owner's stored connector named `serverName`. */
+async function storedConnector(
+  ctx: ManageConnectorsContext,
+  owner: PluginOwner,
   serverName: string,
-  owner: Record<string, unknown>,
-  warning?: string,
-): ToolResult {
+): Promise<ConnectorRef | null> {
+  if (owner.kind === "person") {
+    const store = new IdentityConnectorStore({ workDir: ctx.runtime.getWorkDir() });
+    return store.get(owner.userId, serverName);
+  }
+  const ws = await ctx.runtime.getWorkspaceStore().get(owner.wsId);
+  return ws?.connectors.find((r) => matchesServerName(r, serverName)) ?? null;
+}
+
+/** Store `ref` in place of the owner's connector of the same name. */
+async function storeConnector(
+  ctx: ManageConnectorsContext,
+  owner: PluginOwner,
+  ref: ConnectorRef,
+): Promise<void> {
+  if (owner.kind === "workspace") return putWorkspaceConnector(ctx, owner.wsId, ref);
+  await new IdentityConnectorStore({ workDir: ctx.runtime.getWorkDir() }).add(owner.userId, ref);
+}
+
+/**
+ * Sign a connection out, then store its new settings. A start made in between
+ * read what was stored until then, so once they are stored the connection is
+ * signed out again: its source goes, any client it registered, and the state it
+ * recorded.
+ */
+async function signOutOnto(
+  ctx: ManageConnectorsContext,
+  owner: PluginOwner,
+  next: ConnectorRef,
+): Promise<void> {
+  const lifecycle = ctx.runtime.getLifecycle();
+  const { serverName } = next;
+  if (owner.kind === "person") {
+    const workDir = ctx.runtime.getWorkDir();
+    await lifecycle.signOutIdentityConnector(owner.userId, serverName, { workDir });
+    await storeConnector(ctx, owner, next);
+    return lifecycle.signOutIdentityConnector(owner.userId, serverName, { workDir });
+  }
+  await lifecycle.replaceConnectionRef(serverName, owner.wsId, next);
+  await storeConnector(ctx, owner, next);
+  if (lifecycle.getInstance(serverName, owner.wsId)) {
+    await lifecycle.replaceConnectionRef(serverName, owner.wsId, next);
+    await lifecycle.adoptStoredRef(serverName, owner.wsId, next);
+  } else {
+    await ctx.runtime.getRegistryForWorkspace(owner.wsId).removeSource(serverName);
+    await lifecycle.seedInstance(serverName, next.url, next, undefined, owner.wsId);
+  }
+}
+
+/**
+ * An update's half of connecting a server: put the connection it has on the
+ * new record (`PluginConnectOptions.supply`). Null to go on as installed: not
+ * an update, or nothing to say about it.
+ */
+async function supplyInstalled(
+  ctx: ManageConnectorsContext,
+  owner: PluginOwner,
+  { name }: CatalogListing,
+  serverName: string,
+  opts: PluginConnectOptions,
+): Promise<ToolResult | null> {
+  if (!opts.supply) return null;
+  const supplied = await supplyConnection(ctx, owner, opts.supply);
+  if (supplied.refused) return errResult(supplied.refused);
+  const { reconnected, warning } = supplied;
+  if (!reconnected && !warning) return null;
+  const said = [
+    reconnected
+      ? `"${name}" now connects with its updated settings. Connect it again to sign in.`
+      : "",
+    warning ?? "",
+  ];
   return {
-    content: textContent(
-      `"${name}" now connects with its updated settings. Connect it again to sign in.${warning ? ` ${warning}` : ""}`,
-    ),
+    content: textContent(said.filter(Boolean).join(" ")),
     structuredContent: {
       ok: true,
       alreadyInstalled: true,
-      reconnected: true,
+      reconnected,
       serverName,
-      ...owner,
+      ...(owner.kind === "person"
+        ? { scope: "identity" }
+        : { scope: "workspace", wsId: owner.wsId }),
       ...(warning ? { warning } : {}),
     },
     isError: false,
   };
-}
-
-/**
- * Move an installed workspace connection to `entry`'s connection settings
- * when they differ (a plugin update whose server record changed): the row is
- * rewritten in place and the connection drops its OAuth records and asks for
- * sign-in, as replacing its OAuth client does. Null when not asked to, when
- * nothing differs, or when the connection is not one this applies to: none
- * installed, or brokered (the broker owns its session's endpoint).
- */
-async function reconfigureWorkspaceConnection(
-  ctx: ManageConnectorsContext,
-  wsId: string,
-  ws: Workspace,
-  entry: CatalogListing,
-  action: RemoteOAuthInstall,
-  serverName: string,
-  opts: PluginConnectOptions,
-): Promise<ToolResult | null> {
-  if (!opts.reconfigure) return null;
-  const existing = ws.connectors.find((b) => matchesServerName(b, serverName));
-  if (!existing || brokeredRef(existing) || isBrokeredAuthKind(action.auth)) return null;
-  const wiring = await resolveInstallWiring(ctx, wsId, ws, entry, action);
-  if ("error" in wiring) return errResult(wiring.error);
-  const settingsOf = (a: RemoteOAuthInstall) =>
-    buildRemoteConnectorRef(a, serverName, undefined, undefined, wiring.staticOAuthClient);
-  const previousAction = remoteInstallOf(opts.previous);
-  const next = owedMove(
-    existing,
-    settingsOf(action),
-    previousAction ? settingsOf(previousAction) : null,
-  );
-  if (!next) return null;
-  // Credentials go before the new settings are stored, so an interruption
-  // leaves old or new settings with no credential, never new with old.
-  const lifecycle = ctx.runtime.getLifecycle();
-  await lifecycle.replaceConnectionRef(serverName, wsId, next);
-  await putWorkspaceConnector(ctx, wsId, next);
-  if (!lifecycle.getInstance(serverName, wsId)) {
-    await lifecycle.seedInstance(serverName, action.url, next, undefined, wsId);
-  }
-  const warning =
-    action.auth === "provider"
-      ? await eagerStartRemoteSource(
-          ctx,
-          next,
-          ctx.runtime.getRegistryForWorkspace(wsId),
-          wsId,
-          entry,
-          action,
-        )
-      : undefined;
-  return reconnectedResult(entry.name, serverName, { scope: "workspace", wsId }, warning);
 }
 
 /**
@@ -4783,10 +4987,12 @@ async function handleGrantConnector(
   callerId: string | null,
   serverName: string,
   targetWsId: string | null,
+  address: string | undefined,
 ): Promise<ToolResult> {
   if (!callerId) return errResult("Authentication required.");
-  if (!serverName) return errResult("serverName is required.");
+  if (!serverName && !address) return errResult("serverName or address is required.");
   if (!targetWsId) return errResult("wsId (the workspace to grant access to) is required.");
+  if (address) return grantPluginByAddress(ctx, callerId, address, targetWsId);
 
   // The connector must be one the caller installed on their identity.
   const installed = await new IdentityConnectorStore({ workDir: ctx.runtime.getWorkDir() }).get(
@@ -4801,7 +5007,12 @@ async function handleGrantConnector(
   const target = await personalGrantTarget(ctx, callerId, targetWsId, REQUIRES.grant_connector);
   if ("isError" in target) return target;
 
-  await setPersonalGrant(ctx, callerId, serverName, targetWsId, true);
+  const outcome = await setPersonalGrant(ctx.runtime, callerId, { serverName }, targetWsId, true);
+  if (outcome === "refused") {
+    return errResult(
+      `"${serverName}" was not turned on: it was removed, or you left ${target.name}, just now.`,
+    );
+  }
   return {
     content: textContent(`Granted "${serverName}" to ${target.name}.`),
     structuredContent: { ok: true, serverName, wsId: targetWsId },
@@ -4810,29 +5021,40 @@ async function handleGrantConnector(
 }
 
 /**
- * Turn a person's personal connector on (`granted`) or off in a workspace, and
- * tell that person's open tabs when the stored grants changed, so every surface
- * that shows the grant (the chat's plugin list, a plugin request card, the
- * sidebar's personal apps) refetches. A write that changed nothing (a re-grant,
- * a revoke of a grant that never existed) publishes nothing: no client state
- * can be stale from it. The event reaches the person alone (`SSE_ROUTES`).
+ * `grant_connector` with an `address`: turn the caller's own plugin that has no
+ * connection on in `targetWsId`, by the same checks. One with a connection is
+ * refused, since its connections' grants say where it is on.
  */
-async function setPersonalGrant(
+async function grantPluginByAddress(
   ctx: ManageConnectorsContext,
-  userId: string,
-  serverName: string,
-  wsId: string,
-  granted: boolean,
-): Promise<void> {
-  const store = ctx.runtime.getPermissionStore();
-  const changed = granted
-    ? await store.grantConnector(userId, serverName, wsId)
-    : await store.revokeConnector(userId, serverName, wsId);
-  if (!changed) return;
-  ctx.runtime.getEventSink().emit({
-    type: "connector.grant_changed",
-    data: { userId, serverName, wsId, granted },
-  });
+  callerId: string,
+  address: string,
+  targetWsId: string,
+): Promise<ToolResult> {
+  const store = new IdentityConnectorStore({ workDir: ctx.runtime.getWorkDir() });
+  const { connectors, plugins } = store.readNow(callerId);
+  const record = plugins.find((p) => p.address === address);
+  if (!record) return errResult(`"${address}" is not one of your plugins.`);
+  const installed = connectors.map(serverNameFromRef);
+  const connection = record.connectors.map(connectionOf).find((name) => installed.includes(name));
+  if (connection) {
+    return errResult(
+      `"${address}" is turned on by its connections: grant each by serverName ("${connection}").`,
+    );
+  }
+  const target = await personalGrantTarget(ctx, callerId, targetWsId, REQUIRES.grant_connector);
+  if ("isError" in target) return target;
+  const outcome = await setPersonalGrant(ctx.runtime, callerId, { address }, targetWsId, true);
+  if (outcome === "refused") {
+    return errResult(
+      `"${address}" was not turned on: it was removed, or you left ${target.name}, just now.`,
+    );
+  }
+  return {
+    content: textContent(`Turned "${address}" on in ${target.name}.`),
+    structuredContent: { ok: true, address, wsId: targetWsId },
+    isError: false,
+  };
 }
 
 /**
@@ -4862,23 +5084,41 @@ async function personalGrantTarget(
 }
 
 /**
- * `revoke_connector` — revoke the caller's grant of `serverName` to `targetWsId`.
+ * `revoke_connector` — revoke the caller's grant of `serverName`, or of the
+ * plugin at `address`, to `targetWsId`.
  * Idempotent and lenient: revoking a grant that doesn't exist is a safe no-op.
+ *
+ * Revoking a connection also ends its plugins' grants by address. A plugin with
+ * a connection has one only while an update drops its last
+ * (`carryGrantsToAddress`), so turning it off meanwhile leaves it off after. The
+ * plugins are read before the connection is revoked, since the update can write
+ * a record that no longer names it while that waits.
  */
 async function handleRevokeConnector(
   ctx: ManageConnectorsContext,
   callerId: string | null,
   serverName: string,
   targetWsId: string | null,
+  address: string | undefined,
 ): Promise<ToolResult> {
   if (!callerId) return errResult("Authentication required.");
-  if (!serverName) return errResult("serverName is required.");
+  if (!serverName && !address) return errResult("serverName or address is required.");
   if (!targetWsId) return errResult("wsId (the workspace to revoke access from) is required.");
 
-  await setPersonalGrant(ctx, callerId, serverName, targetWsId, false);
+  const subject = address ? { address } : { serverName };
+  const { plugins } = new IdentityConnectorStore({ workDir: ctx.runtime.getWorkDir() }).readNow(
+    callerId,
+  );
+  const naming = address
+    ? []
+    : plugins.filter((p) => p.connectors.some((c) => connectionOf(c) === serverName));
+  await setPersonalGrant(ctx.runtime, callerId, subject, targetWsId, false);
+  for (const plugin of naming) {
+    await setPersonalGrant(ctx.runtime, callerId, { address: plugin.address }, targetWsId, false);
+  }
   return {
-    content: textContent(`Revoked "${serverName}" from workspace.`),
-    structuredContent: { ok: true, serverName, wsId: targetWsId },
+    content: textContent(`Revoked "${address || serverName}" from workspace.`),
+    structuredContent: { ok: true, ...subject, wsId: targetWsId },
     isError: false,
   };
 }
@@ -4949,21 +5189,15 @@ async function handleUninstallIdentity(
   // Revoke every workspace grant FIRST — fail-closed, so a dangling grant never
   // references a removed connector. Read the connector's grants and revoke each
   // (idempotent).
-  const grantedWorkspaces = await ctx.runtime
-    .getPermissionStore()
-    .getConnectorGrants(callerId, serverName);
-  for (const wsId of grantedWorkspaces) {
-    await setPersonalGrant(ctx, callerId, serverName, wsId, false);
-  }
-
-  // Drop the connector's per-tool allow/deny policies too — personal-connector
-  // policies live under the user-scope record (`resolvePermissionOwner` →
-  // `{scope:"user"}`). They have no meaning once the connector is gone, and
-  // leaving them lets a stale "always allow" silently rebind on a reinstall (same
-  // deterministic serverName). Mirrors the workspace uninstall's `deleteConnector`.
-  await ctx.runtime
-    .getPermissionStore()
-    .deleteConnector({ scope: "user", userId: callerId }, serverName);
+  const permissions = ctx.runtime.getPermissionStore();
+  const revoked = new Set<string>();
+  const revokeGrants = async () => {
+    for (const wsId of await permissions.getConnectorGrants(callerId, serverName)) {
+      await setPersonalGrant(ctx.runtime, callerId, { serverName }, wsId, false);
+      revoked.add(wsId);
+    }
+  };
+  await revokeGrants();
 
   // Full teardown: stop + drop the source, delete identity credentials, remove the
   // install record.
@@ -4971,17 +5205,30 @@ async function handleUninstallIdentity(
     .getLifecycle()
     .uninstallIdentityConnector(callerId, serverName, { workDir: ctx.runtime.getWorkDir() });
 
+  // Drop the connector's per-tool allow/deny policies too — personal-connector
+  // policies live under the user-scope record (`resolvePermissionOwner` →
+  // `{scope:"user"}`). They have no meaning once the connector is gone, and
+  // leaving them lets a stale "always allow" silently rebind on a reinstall (same
+  // deterministic serverName). Mirrors the workspace uninstall's `deleteConnector`.
+  //
+  // Then revoke again, for a grant made during the teardown. The order matters:
+  // this write waits for every grant that found the connector installed, and a
+  // grant written after it finds the connector gone and is refused
+  // (`setPersonalGrant`).
+  await permissions.deleteConnector({ scope: "user", userId: callerId }, serverName);
+  await revokeGrants();
+
   return {
     content: textContent(
-      grantedWorkspaces.length > 0
-        ? `Removed "${serverName}" and turned it off in ${grantedWorkspaces.length} workspace(s).`
+      revoked.size > 0
+        ? `Removed "${serverName}" and turned it off in ${revoked.size} workspace(s).`
         : `Removed "${serverName}".`,
     ),
     structuredContent: {
       ok: true,
       scope: "identity",
       serverName,
-      revokedWorkspaces: grantedWorkspaces.length,
+      revokedWorkspaces: revoked.size,
     },
     isError: false,
   };

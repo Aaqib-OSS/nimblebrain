@@ -225,14 +225,17 @@ import type {
 import { isTaskForbiddenSkillTool } from "../platform/skills/source.ts";
 import { type BoundServer, startBoundServers, stopBoundServers } from "../plugins/bound-servers.ts";
 import { checkConfiguredPlugins, type ResolvedPlugins } from "../plugins/index.ts";
+import { personalPluginsOnIn } from "../plugins/installed/grants.ts";
 import {
   boundConnectorOf,
   connectionOf,
   createPluginRecordStore,
   type InstalledPluginRecord,
+  type OwnerInstalls,
   type PluginOwner,
   type PluginRecordStore,
   sameOwner,
+  serverRecordsOf,
 } from "../plugins/installed/record.ts";
 import { withoutUnloadable } from "../plugins/loads.ts";
 import type {
@@ -306,7 +309,11 @@ import {
   parseSkillFile,
   partitionSkills,
 } from "../skills/loader.ts";
-import { loadManagedPoolSkills, managedSkillRoots } from "../skills/managed-skills.ts";
+import {
+  loadManagedPoolSkills,
+  managedSkillPlugin,
+  managedSkillRoots,
+} from "../skills/managed-skills.ts";
 import { type SkillMatch, SkillMatcher } from "../skills/matcher.ts";
 import { partitionSkillsByRole } from "../skills/select.ts";
 import {
@@ -840,8 +847,7 @@ export interface DeletedWorkspaceRow {
 
 /** What {@link Runtime.restoreWorkspace} did. */
 export type WorkspaceRestoreResult =
-  | { restored: true; workspace: Workspace }
-  | { restored: false; reason: "not_found" | "purging" };
+  { restored: true; workspace: Workspace } | { restored: false; reason: "not_found" | "purging" };
 
 /**
  * How long `shutdown` waits for the scheduler's runs in flight to settle
@@ -5501,6 +5507,7 @@ export class Runtime {
     }
     const registry = this._workspaceRegistries.get(wsId);
     this._workspaceRegistries.delete(wsId);
+    registry?.supersedeStarts();
     for (const name of registry?.sourceNames() ?? []) {
       await registry?.removeSource(name).catch((err: unknown) => {
         log.warn("[workspace] a connector did not stop", {
@@ -6224,10 +6231,7 @@ export class Runtime {
       () =>
         plainConnectorRecords({
           workDir: this.getWorkDir(),
-          refs: async () =>
-            owner.kind === "workspace"
-              ? ((await this.getWorkspaceStore().get(owner.wsId))?.connectors ?? [])
-              : new IdentityConnectorStore({ workDir: this.getWorkDir() }).list(owner.userId),
+          refs: async () => (await this.ownerInstalls(owner)).connectors,
           snapshots: () => this._catalogListings.snapshots(),
           ...(opts.onArtifactRetryAt ? { onArtifactRetryAt: opts.onArtifactRetryAt } : {}),
         }),
@@ -6396,33 +6400,39 @@ export class Runtime {
     return this._pluginRecords;
   }
 
+  /** The connectors and installed plugins stored for `owner`, from one read. */
+  private async ownerInstalls(owner: PluginOwner): Promise<OwnerInstalls> {
+    if (owner.kind === "person") {
+      return new IdentityConnectorStore({ workDir: this.getWorkDir() }).readNow(owner.userId);
+    }
+    const ws = await this.getWorkspaceStore().get(owner.wsId);
+    return { connectors: ws?.connectors ?? [], plugins: ws?.plugins ?? [] };
+  }
+
   /**
-   * The server records `owner`'s installed plugins supplied, in its install
-   * order, then those an install for it is connecting with: what the
-   * connector list reads ahead of its own for that owner.
+   * The server records `owner`'s installed plugins carry, then those an install
+   * for it is connecting with: what the connector list reads ahead of its own
+   * for that owner. The list takes the first record of a server, so the
+   * supplier's comes before another plugin's (`supplierOf`). An update's pending
+   * record stands in for the stored one it replaces.
    */
   async installedServerRecords(
     owner: PluginOwner,
   ): Promise<Array<{ address: string; detail: ServerDetail }>> {
-    let records: InstalledPluginRecord[] = [];
+    const pending = this._pendingServerRecords.filter((p) => sameOwner(p.owner, owner));
+    let installs: OwnerInstalls = { connectors: [], plugins: [] };
     try {
-      records = await this.getPluginRecords().list(owner);
+      installs = await this.ownerInstalls(owner);
     } catch (err) {
       log.warn(`[plugins] installed-plugin records cannot be read: ${String(err)}`);
     }
-    return [
-      ...records.flatMap((r) =>
-        r.connectors.map((c) => ({ address: r.address, detail: c.server })),
-      ),
-      ...this._pendingServerRecords
-        .filter((p) => sameOwner(p.owner, owner))
-        .map(({ address, detail }) => ({ address, detail })),
-    ];
+    return serverRecordsOf(installs, pending);
   }
 
   /**
-   * Run `fn` with `records` visible to `owner`'s connector list, behind its
-   * installed plugins': an install connects its servers before it writes its
+   * Run `fn` with `records` visible to `owner`'s connector list, in place of
+   * the stored record of the same plugin, else behind the installed ones: an
+   * install connects its servers before it writes its
    * record (the record comes last), and the connect path reads each server's
    * placements and declarations from the connector list.
    */
@@ -7135,7 +7145,7 @@ export class Runtime {
 
     const userPool = userId
       ? [
-          ...this.userManagedSkills(workDir, userId, options.keepOffHere ? null : wsId),
+          ...this.userManagedSkills(workDir, userId, wsId, options),
           ...loadUserTierSkills(workDir, userId, options.keepOffHere ? null : wsId),
         ]
       : [];
@@ -7143,14 +7153,47 @@ export class Runtime {
     return mergeScopedSkills(orgPool, workspacePool, userPool);
   }
 
-  /** A person's plugins' unbound managed skills, less the ones they turned off in `wsId`. */
-  private userManagedSkills(workDir: string, userId: string, wsId: string | null): Skill[] {
+  /**
+   * A person's plugins' unbound managed skills: in `wsId`, those of the plugins
+   * they turned on there (ADR-0069), less the skills they turned off there. With
+   * no workspace, all of them.
+   */
+  private userManagedSkills(
+    workDir: string,
+    userId: string,
+    wsId: string | null,
+    options: { keepOffHere?: boolean },
+  ): Skill[] {
     const skills = loadManagedPoolSkills(
       managedSkillRoots(workDir, { kind: "person", userId }).pluginSkills,
     );
     if (!wsId || skills.length === 0) return skills;
-    const off = skillsOffIn(workDir, userId, wsId);
-    return off.size === 0 ? skills : skills.filter((s) => !off.has(s.manifest.name));
+    const pluginsOn = this.personalPluginsOn(workDir, userId, wsId);
+    const off = options.keepOffHere ? new Set<string>() : skillsOffIn(workDir, userId, wsId);
+    return skills.filter((s) => {
+      const plugin = managedSkillPlugin(s.manifest.provenance?.source);
+      return plugin !== null && pluginsOn.has(plugin) && !off.has(s.manifest.name);
+    });
+  }
+
+  /**
+   * The person's plugins that are on in `wsId`. None when their grants or
+   * records cannot be read, as for a bound skill
+   * ({@link personalConnectorSkillCandidates}), and the run goes on.
+   */
+  private personalPluginsOn(workDir: string, userId: string, wsId: string): Set<string> {
+    try {
+      const { connectors, plugins } = new IdentityConnectorStore({ workDir }).readNow(userId);
+      const grants = this.getPermissionStore().grantsNow(userId);
+      return personalPluginsOnIn({ connectors, records: plugins, grants }, wsId);
+    } catch (err) {
+      log.warn(
+        `[runtime] personal plugin skills: skipping for "${userId}" in "${wsId}" — ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return new Set();
+    }
   }
 
   /**
@@ -7738,6 +7781,7 @@ export class Runtime {
     // system source, the platform apps) is not stopped by a registry; the
     // runtime created them, so it stops them here, each once.
     for (const [_wsId, reg] of this._workspaceRegistries) {
+      reg.supersedeStarts();
       for (const name of reg.sourceNames()) {
         await reg.removeSource(name);
       }
@@ -8155,8 +8199,7 @@ const PROBE_TIMEOUT_MS = 1500;
 
 /** A runtime's probe, asked within `PROBE_TIMEOUT_MS`: what its agent said, or why it said nothing. */
 type Probed =
-  | { answered: true; described: RuntimeDescription }
-  | { answered: false; error: unknown };
+  { answered: true; described: RuntimeDescription } | { answered: false; error: unknown };
 
 async function probeWithin(runtime: AgentRuntime): Promise<Probed> {
   if (!runtime.probe) return { answered: false, error: new Error("the runtime has no probe") };
@@ -8458,11 +8501,7 @@ function withSpendStop(
 
 /** The fields that say why a run stopped, beyond its stop reason. */
 type StopDetailField =
-  | "finishReason"
-  | "finishReasonRaw"
-  | "spendAccountId"
-  | "spendStop"
-  | "wrapUpLimit";
+  "finishReason" | "finishReasonRaw" | "spendAccountId" | "spendStop" | "wrapUpLimit";
 
 /**
  * Why a run stopped, beyond its stop reason: the fields an engine result, a run

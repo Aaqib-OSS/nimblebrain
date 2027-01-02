@@ -28,6 +28,7 @@ const THIRD_WS_ID = "ws_00c1d2e3f4a5b6c7";
 
 let plugins: Plugin[] = [];
 let personal: PersonalConnector[] = [];
+let storedKeys: { key: string; updatedAt: string }[] = [];
 
 function installed(): InstalledConnector {
   return {
@@ -54,6 +55,7 @@ const listPersonalConnectors = mock<typeof ApiClient.listPersonalConnectors>(asy
 }));
 const grantConnector = mock<typeof ApiClient.grantConnector>(async () => {});
 const revokeConnector = mock<typeof ApiClient.revokeConnector>(async () => {});
+const setPluginOn = mock<typeof ApiClient.setPluginOn>(async () => {});
 const readSkillBody = mock<typeof ApiClient.readSkillBody>(async (_wsId, id) => ({
   body: `Body of ${id}`,
 }));
@@ -115,6 +117,7 @@ mock.module("../api/client", () => ({
   listPersonalConnectors,
   grantConnector,
   revokeConnector,
+  setPluginOn,
   listConnectorSkills,
   readSkillBody,
   initiateIdentityConnect,
@@ -126,7 +129,7 @@ mock.module("../api/client", () => ({
   updatePlugin,
   listConnectorToolsWithPermissions,
   setConnectorPermissions,
-  listWorkspaceSecretKeys: async () => ({ keys: [] }),
+  listWorkspaceSecretKeys: async () => ({ keys: storedKeys }),
 }));
 
 const ReactDOMClient = await import("react-dom/client");
@@ -192,6 +195,7 @@ afterEach(() => {
 beforeEach(() => {
   plugins = [];
   personal = [];
+  storedKeys = [];
   location = "";
   for (const m of [
     listPlugins,
@@ -199,6 +203,7 @@ beforeEach(() => {
     listPersonalConnectors,
     grantConnector,
     revokeConnector,
+    setPluginOn,
     initiateIdentityConnect,
     initiateComposioIdentityConnect,
     signOutPersonalConnector,
@@ -836,7 +841,7 @@ describe("PluginDetailPage — skills bound to no server", () => {
     expect(dialog()?.textContent).toContain("Removes its skills for everyone in Helix.");
     expect(uninstallPlugin).not.toHaveBeenCalled();
     await click(button(dialog()!, "Remove"));
-    expect(uninstallPlugin).toHaveBeenCalledWith("notes@acme", "workspace", WS_ID);
+    expect(uninstallPlugin).toHaveBeenCalledWith("notes@acme", "workspace", WS_ID, []);
     expect(location).toBe(`/w/${SLUG}/plugins`);
   });
 
@@ -861,14 +866,14 @@ describe("PluginDetailPage — skills bound to no server", () => {
     plugins = [mine];
     mounted = await mount(pagePath(mine.id), "member");
     expect(testId(mounted.container, "plugin-owner")?.textContent).toBe(
-      "Skills for you, in every workspace",
+      "Skills for you, where you turn them on",
     );
     expect(
       mounted.container.getElementsByTagName("h1")[0]?.parentElement?.parentElement?.className,
     ).toContain("@max-[40rem]/main:flex-wrap");
     await click(testId(mounted.container, "plugin-remove"));
     await click(button(dialog()!, "Remove"));
-    expect(uninstallPlugin).toHaveBeenCalledWith("notes@acme", "person", WS_ID);
+    expect(uninstallPlugin).toHaveBeenCalledWith("notes@acme", "person", WS_ID, []);
     expect(listPersonalConnectors).not.toHaveBeenCalled();
   });
 
@@ -910,6 +915,38 @@ describe("PluginDetailPage — skills bound to no server", () => {
 
     mounted = await mount(pagePath("person:granola"));
     expect(ownSkills(mounted.container)).toEqual(["Meeting recaps"]);
+  });
+
+  test("a person turns their own on here and off again, and its skills say where they load", async () => {
+    const skill = { ...NOTES.skills[0]!, loading: undefined };
+    const mine: Plugin = { ...NOTES, id: "person:plugin:notes@acme", owner: { kind: "person" } };
+    plugins = [{ ...mine, granted: false, skills: [skill] }];
+    mounted = await mount(pagePath(mine.id), "member");
+    const here = () => testId(mounted!.container, "plugin-here")!;
+    expect(here().textContent).toContain("until you turn it on");
+    expect(ownSkills(mounted.container)[0]).toContain("Off here");
+
+    plugins = [mine];
+    await click(button(here(), "Use here"));
+    await settle();
+    expect(setPluginOn).toHaveBeenLastCalledWith("notes@acme", WS_ID, true);
+    expect(here().textContent).toContain("On here.");
+    expect(ownSkills(mounted.container)[0]).not.toContain("Off here");
+
+    // A failed change leaves it as it was.
+    setPluginOn.mockImplementationOnce(async () => {
+      throw new Error("no");
+    });
+    await click(button(here(), "Stop using here"));
+    await settle();
+    expect(setPluginOn).toHaveBeenLastCalledWith("notes@acme", WS_ID, false);
+    expect(here().textContent).toContain("On here.");
+  });
+
+  test("a workspace's skills-only plugin has nothing to turn on", async () => {
+    plugins = [NOTES];
+    mounted = await mount(pagePath(NOTES.id), "admin");
+    expect(testId(mounted.container, "plugin-here")).toBeNull();
   });
 });
 
@@ -981,6 +1018,44 @@ describe("PluginDetailPage — a person's plugin", () => {
     expect(
       row(mounted.container, "Quarry").querySelector('[aria-label="Stop using Granola in Quarry"]'),
     ).not.toBeNull();
+  });
+
+  test("a workspace where only some of its connections are granted reads Partly on, and can be turned on or off", async () => {
+    const both = granola(true);
+    plugins = [
+      { ...both, servers: [...both.servers, { ...both.servers[0]!, serverName: "calendar" }] },
+    ];
+    personal = [
+      granolaConnector([WS_ID, OTHER_WS_ID, THIRD_WS_ID]),
+      { ...granolaConnector([WS_ID, THIRD_WS_ID]), serverName: "calendar" },
+    ];
+    mounted = await mount(pagePath("person:granola"));
+    expect(workspaceRows(mounted.container)).toEqual([
+      { name: "Helix", current: true, state: "On" },
+      { name: "Orbit", current: false, state: "Partly on" },
+      { name: "Quarry", current: false, state: "On" },
+    ]);
+    const orbit = row(mounted.container, "Orbit");
+    expect(button(orbit, "Use in Orbit")).toBeDefined();
+    await click(button(orbit, "Stop using"));
+    await click(button(dialog()!, "Stop using"));
+    expect(revokeConnector.mock.calls).toEqual([
+      ["granola", OTHER_WS_ID],
+      ["calendar", OTHER_WS_ID],
+    ]);
+  });
+
+  test("partly on in this workspace, it says so and offers both", async () => {
+    const both = granola(false);
+    plugins = [
+      { ...both, servers: [...both.servers, { ...both.servers[0]!, serverName: "calendar" }] },
+    ];
+    personal = [granolaConnector([WS_ID]), { ...granolaConnector([]), serverName: "calendar" }];
+    mounted = await mount(pagePath("person:granola"));
+    const here = testId(mounted.container, "plugin-here")!;
+    expect(here.textContent).toContain("only some of Granola's connections in Helix");
+    expect(button(here, "Use here")).toBeDefined();
+    expect(button(here, "Stop using here")).toBeDefined();
   });
 
   test("the workspace the page is in comes first", async () => {
@@ -1266,13 +1341,241 @@ describe("PluginDetailPage — a person's plugin", () => {
     expect(location).toBe(`/w/${SLUG}/plugins`);
   });
 
+  describe("a plugin that shares its connection with another", () => {
+    const shared = (serverName: string) =>
+      new Error(`"${serverName}" is used by github-direct@acme and github@acme`);
+
+    test("a person's is removed by its address, and the dialog says the connection stays", async () => {
+      const old: Plugin = {
+        ...granola(true),
+        id: "person:plugin:granola-direct@acme",
+        address: "granola-direct@acme",
+      };
+      plugins = [old, { ...old, id: "person:plugin:granola@acme", address: "granola@acme" }];
+      personal = [granolaConnector([WS_ID])];
+      removePersonalConnector.mockImplementation(async (serverName) => {
+        throw shared(serverName);
+      });
+      mounted = await mount(pagePath(old.id));
+      await clickMenuItem(mounted.container, "Granola", "Remove…");
+      expect(dialog()?.textContent).toContain(
+        "Removes granola-direct@acme from your account. Its connection stays, because granola@acme uses it too.",
+      );
+      expect(dialog()?.textContent).not.toContain("Signs out");
+      await click(button(dialog()!, "Remove"));
+      expect(uninstallPlugin).toHaveBeenCalledWith("granola-direct@acme", "person", WS_ID, []);
+      expect(location).toBe(`/w/${SLUG}/plugins`);
+    });
+
+    test("a workspace's is removed by its address, and its update leaves the sidebar count", async () => {
+      const old: Plugin = {
+        ...GITHUB,
+        id: "workspace:plugin:github-direct@acme",
+        address: "github-direct@acme",
+        updateAvailable: true,
+      };
+      const next: Plugin = {
+        ...GITHUB,
+        id: "workspace:plugin:github@acme",
+        address: "github@acme",
+      };
+      plugins = [old, next];
+      uninstallConnector.mockImplementation(async (serverName) => {
+        throw shared(serverName);
+      });
+      uninstallPlugin.mockImplementation(async () => {
+        plugins = [next];
+        return { ok: true };
+      });
+      mounted = await mount(pagePath(old.id), "admin", { withUpdatesProvider: true });
+      expect(sidebarUpdateCount).toBe(1);
+      await clickMenuItem(mounted.container, "GitHub", "Remove…");
+      expect(dialog()?.textContent).toContain(
+        "Removes github-direct@acme for everyone in this workspace. Its connection stays, because github@acme uses it too.",
+      );
+      await click(button(dialog()!, "Remove"));
+      expect(uninstallPlugin).toHaveBeenCalledWith("github-direct@acme", "workspace", WS_ID, []);
+      expect(location).toBe(`/w/${SLUG}/plugins`);
+      expect(sidebarUpdateCount).toBe(0);
+    });
+
+    test("a plugin that shares one of two connections names the one that stays", async () => {
+      const old: Plugin = {
+        ...granola(true),
+        address: "suite@acme",
+        servers: [
+          { serverName: "granola", status: "ready", account: null },
+          { serverName: "calendar", status: "ready", account: null },
+        ],
+      };
+      plugins = [
+        old,
+        { ...granola(true), id: "person:plugin:granola@acme", address: "granola@acme" },
+      ];
+      personal = [granolaConnector([])];
+      mounted = await mount(pagePath(old.id));
+      await clickMenuItem(mounted.container, "Granola", "Remove…");
+      expect(dialog()?.textContent).toContain(
+        "Signs out and removes it from your account. granola stays, because granola@acme uses it too.",
+      );
+      await click(button(dialog()!, "Remove"));
+      expect(uninstallPlugin.mock.calls).toEqual([["suite@acme", "person", WS_ID, ["calendar"]]]);
+      expect(removePersonalConnector).not.toHaveBeenCalled();
+    });
+
+    test("a person's Remove counts only the workspaces of the connections that go", async () => {
+      const suite: Plugin = {
+        ...granola(true),
+        address: "suite@acme",
+        servers: [
+          { serverName: "granola", status: "ready", account: null },
+          { serverName: "calendar", status: "ready", account: null },
+        ],
+      };
+      plugins = [
+        suite,
+        { ...granola(true), id: "person:plugin:granola@acme", address: "granola@acme" },
+      ];
+      const removeText = async (calendarGrants: string[]) => {
+        personal = [
+          granolaConnector([WS_ID, OTHER_WS_ID]),
+          { ...granolaConnector(calendarGrants), serverName: "calendar" },
+        ];
+        const page = await mount(pagePath(suite.id));
+        mounted = page;
+        await clickMenuItem(page.container, "Granola", "Remove…");
+        const text = dialog()?.textContent ?? "";
+        page.unmount();
+        mounted = null;
+        return text;
+      };
+      // On only through the connection that stays, so nothing turns off.
+      const none = await removeText([]);
+      expect(none).toContain("granola stays");
+      expect(none).not.toContain("It turns off");
+      expect(await removeText([WS_ID])).toContain("It turns off in the 1 workspace it is on in.");
+    });
+
+    test("a workspace plugin's Remove, opened from the connection that stays, names what goes and its credentials", async () => {
+      const suite: Plugin = {
+        ...GITHUB,
+        id: "workspace:plugin:suite@acme",
+        address: "suite@acme",
+        displayName: "Acme Suite",
+        servers: [...GITHUB.servers, { serverName: "db-query", status: "ready", account: null }],
+      };
+      plugins = [suite, { ...GITHUB, id: "workspace:plugin:github@acme", address: "github@acme" }];
+      getInstalledConnector.mockImplementation(async (serverName) => ({
+        installed:
+          serverName === "github"
+            ? installed()
+            : {
+                ...installed(),
+                serverName,
+                displayName: "DB Query",
+                catalog: {
+                  id: "com.acme/db-query",
+                  name: "DB Query",
+                  description: "Read-only queries",
+                  url: "https://mcp.acme.test/mcp",
+                  auth: "provider",
+                  secretHeaders: { "X-Db-Url": { ref: "credential", key: "acme.db_url" } },
+                },
+              },
+      }));
+      storedKeys = [{ key: "acme.db_url", updatedAt: "2026-12-01T00:00:00.000Z" }];
+      mounted = await mount(pagePath(suite.id));
+      await clickMenuItem(mounted.container, "GitHub", "Remove…");
+      const text = dialog()?.textContent ?? "";
+      expect(text).toContain("Remove Acme Suite?");
+      expect(text).toContain(
+        "Removes suite@acme for everyone in this workspace, along with its tool permissions and its connection db-query. github stays, because github@acme uses it too.",
+      );
+      expect(text).toContain("acme.db_url");
+      await click(button(dialog()!, "Remove"));
+      expect(uninstallPlugin.mock.calls).toEqual([
+        ["suite@acme", "workspace", WS_ID, ["db-query"]],
+      ]);
+    });
+
+    for (const owner of ["person", "workspace"] as const) {
+      test(`a ${owner}'s stops when the connection it said stays would now go, and says so first`, async () => {
+        const base = owner === "person" ? granola(true) : GITHUB;
+        const old: Plugin = { ...base, id: `${owner}:plugin:old@acme`, address: "old@acme" };
+        plugins = [old, { ...base, id: `${owner}:plugin:new@acme`, address: "new@acme" }];
+        personal = [granolaConnector([])];
+        mounted = await mount(pagePath(old.id));
+        await clickMenuItem(mounted.container, base.displayName, "Remove…");
+        expect(dialog()?.textContent).toContain("Its connection stays");
+
+        // The other plugin is removed in another tab, which emits no event, so
+        // the server refuses to take the connection this dialog said stays.
+        plugins = [old];
+        uninstallPlugin.mockImplementationOnce(async () => {
+          throw new Error("Nothing was removed.");
+        });
+        await click(button(dialog()!, "Remove"));
+        await settle();
+        expect(uninstallPlugin.mock.calls).toEqual([["old@acme", owner, WS_ID, []]]);
+        expect(dialog()?.textContent).toContain("Nothing was removed.");
+        expect(dialog()?.textContent).not.toContain("stays");
+
+        await click(button(dialog()!, "Remove"));
+        const goes = base.servers.map((s) => s.serverName);
+        expect(uninstallPlugin.mock.calls[1]).toEqual(["old@acme", owner, WS_ID, goes]);
+      });
+    }
+
+    for (const owner of ["person", "workspace"] as const) {
+      test(`a ${owner}'s says what the connection that stayed needs, and says nothing when it needs nothing`, async () => {
+        const base = owner === "person" ? granola(true) : GITHUB;
+        const old: Plugin = { ...base, id: `${owner}:plugin:old@acme`, address: "old@acme" };
+        const next: Plugin = { ...base, id: `${owner}:plugin:new@acme`, address: "new@acme" };
+        const serverName = base.servers[0]!.serverName;
+        const remove = async (changes: ApiClient.KeptConnectionChanges) => {
+          plugins = [old, next];
+          personal = [granolaConnector([])];
+          uninstallPlugin.mockImplementationOnce(async () => ({ ok: true, ...changes }));
+          const page = await mount(pagePath(old.id));
+          mounted = page;
+          await clickMenuItem(page.container, base.displayName, "Remove…");
+          await click(button(dialog()!, "Remove"));
+          await settle();
+          const text = document.body.textContent ?? "";
+          page.unmount();
+          mounted = null;
+          return text;
+        };
+        expect(await remove({ reconnectedConnectors: [] })).not.toContain("was removed");
+        const moved = await remove({ reconnectedConnectors: [serverName] });
+        expect(moved).toContain(`${base.displayName} was removed`);
+        expect(moved).toContain(`${serverName} uses updated connection settings — sign in again`);
+        const kept = await remove({ reconnectedConnectors: [], warning: "It keeps its settings." });
+        expect(kept).toContain("It keeps its settings.");
+      });
+    }
+
+    test("another owner's plugin with the same server shares nothing", async () => {
+      const mine: Plugin = { ...granola(true), address: "granola@acme" };
+      plugins = [
+        { ...mine, id: "workspace:plugin:granola@acme", owner: { kind: "workspace" } },
+        mine,
+      ];
+      personal = [granolaConnector([WS_ID])];
+      mounted = await mount(pagePath(mine.id));
+      await clickMenuItem(mounted.container, "Granola", "Remove…");
+      expect(dialog()?.textContent).toContain("Signs out and removes it from your account.");
+      expect(dialog()?.textContent).not.toContain("stays");
+    });
+  });
+
   test("removing an ungranted personal plugin with a pending update clears the sidebar update count", async () => {
     plugins = [{ ...granola(false), address: "granola@acme", updateAvailable: true }];
     personal = [granolaConnector([])];
-    removePersonalConnector.mockImplementation(async (serverName) => {
+    uninstallPlugin.mockImplementation(async () => {
       plugins = [];
       personal = [];
-      return { ok: true, scope: "identity", serverName, revokedWorkspaces: 0 };
+      return { ok: true };
     });
     mounted = await mount(pagePath("person:granola"), "member", { withUpdatesProvider: true });
     expect(sidebarUpdateCount).toBe(1);

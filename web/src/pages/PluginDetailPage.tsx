@@ -13,12 +13,14 @@ import {
   getInstalledConnector,
   grantConnector,
   type InstalledConnector,
+  type KeptConnectionChanges,
   listPersonalConnectors,
   listPlugins,
   type PersonalConnector,
   readSkillBody,
   removePersonalConnector,
   revokeConnector,
+  setPluginOn,
   signOutPersonalConnector,
   uninstallPlugin,
   updatePlugin,
@@ -39,7 +41,10 @@ import {
   startPluginSignIn,
 } from "../components/connectors/personal-connector";
 import { ToolPermissionsTable } from "../components/connectors/ToolPermissionsTable";
-import { UninstallConnectorDialog } from "../components/connectors/UninstallConnectorDialog";
+import {
+  type PluginRemoval,
+  UninstallConnectorDialog,
+} from "../components/connectors/UninstallConnectorDialog";
 import { WorkspaceSecretsSection } from "../components/connectors/WorkspaceSecretsSection";
 import { useNotice } from "../components/notices";
 import {
@@ -61,11 +66,14 @@ import { useCanWriteActiveWorkspace } from "../hooks/useScopedRole";
 import {
   catalogLine,
   isActionableUpdate,
+  keptConnections,
+  leavingConnections,
   ownerLine,
   pluginAccount,
   pluginConnected,
   pluginPath,
   reconnectedSignInNote,
+  removalNotice,
   unboundSkills,
   workspacePluginForServer,
 } from "../lib/plugins";
@@ -127,6 +135,7 @@ function PluginDetail({ slug, pluginRef }: { slug: string; pluginRef: string }) 
   // Held above the missing-plugin branch so a lifecycle refresh removing the
   // plugin from the listing never unmounts this notice before the user sees it.
   const [orphanNotice, setOrphanNotice] = useState<OrphanNotice | null>(null);
+  const { refresh: refreshSidebarUpdates } = usePluginUpdates();
   const reqRef = useRef(0);
 
   const refresh = useCallback(
@@ -188,13 +197,7 @@ function PluginDetail({ slug, pluginRef }: { slug: string; pluginRef: string }) 
   }
   if (plugin.servers.length === 0) {
     return (
-      <SkillsPlugin
-        plugin={plugin}
-        plugins={plugins}
-        slug={slug}
-        wsId={wsId}
-        onChanged={() => void refresh()}
-      />
+      <SkillsPlugin plugin={plugin} plugins={plugins} slug={slug} wsId={wsId} onChanged={refresh} />
     );
   }
   return plugin.owner.kind === "workspace" ? (
@@ -205,6 +208,9 @@ function PluginDetail({ slug, pluginRef }: { slug: string; pluginRef: string }) 
       wsId={wsId}
       onChanged={() => void refresh()}
       onRemoved={(notice) => {
+        // A plugin whose connections all stay emits no lifecycle event, so
+        // nothing else refreshes the sidebar's update count.
+        refreshSidebarUpdates();
         // A clean uninstall leaves nothing to configure, so the page goes with
         // it. A key that outlived the connector is the one thing left to say,
         // so that case stays put and says so.
@@ -419,7 +425,10 @@ function ownSkillRow(
   return {
     name: skill.name,
     description: skill.description,
-    loads: skillLoadsText(skill, plugins, { includeDefault: true }) ?? "",
+    // The listing leaves `loading` out for a plugin that is off here.
+    loads: skill.loading
+      ? (skillLoadsText(skill, plugins, { includeDefault: true }) ?? "")
+      : "Off here",
     details,
   };
 }
@@ -453,7 +462,7 @@ function PluginOwnSkills({
         title="Skills"
         hint={
           plugin.owner.kind === "person"
-            ? "These load like your own skills, in every workspace you are in. They are read-only: an update replaces them."
+            ? `These load only in workspaces where ${plugin.displayName} is on. They are read-only: an update replaces them.`
             : "These load like the workspace's own skills. They are read-only: an update replaces them."
         }
       />
@@ -488,9 +497,11 @@ function PluginOwnSkills({
 
 /**
  * A plugin with no server: skills installed from a catalog on their own. There
- * is no connection to sign in, grant or configure, so the page is its name,
- * its skills, its update, and Remove (by its address) for whoever may change
- * its owner: the person, or a workspace admin. A required one is not removed.
+ * is no connection to sign in or configure, so the page is its name, its
+ * skills, its update, and Remove (by its address) for whoever may change its
+ * owner: the person, or a workspace admin. A required one is not removed. A
+ * person's own is turned on here and off again at once, with no confirm: it
+ * brings no account the agent would act as.
  */
 function SkillsPlugin({
   plugin,
@@ -503,19 +514,40 @@ function SkillsPlugin({
   plugins: readonly Plugin[];
   slug: string;
   wsId: string;
-  onChanged: () => void;
+  onChanged: () => Promise<void>;
 }) {
   const navigate = useNavigate();
   const { workspaces } = useWorkspaceContext();
   const { refresh: refreshSidebarUpdates } = usePluginUpdates();
   const canWriteWorkspace = useCanWriteActiveWorkspace();
+  const notify = useNotice();
   const [confirmingRemove, setConfirmingRemove] = useState(false);
+  // The state a change in flight is moving to, shown until it lands or fails.
+  const [pending, setPending] = useState<boolean | null>(null);
   const mine = plugin.owner.kind === "person";
   const canManage = mine || canWriteWorkspace;
   const workspaceName = workspaces.find((w) => w.id === wsId)?.name ?? "this workspace";
   const name = plugin.displayName;
   const address = plugin.address;
   const removable = canManage && !!address && !plugin.required;
+
+  const turn = async (on: boolean) => {
+    if (!address) return;
+    setPending(on);
+    try {
+      await setPluginOn(address, wsId, on);
+      notify({ level: "success", title: `${name} is ${on ? "on" : "off"} in ${workspaceName}` });
+    } catch (err) {
+      notify({
+        level: "error",
+        title: `Couldn't turn ${name} ${on ? "on" : "off"} in ${workspaceName}`,
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      await onChanged();
+      setPending(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -529,7 +561,7 @@ function SkillsPlugin({
           <h1 className="text-2xl font-semibold tracking-tight leading-tight">{name}</h1>
           <p className="mt-1 text-xs text-muted-foreground" data-testid="plugin-owner">
             {mine
-              ? "Skills for you, in every workspace"
+              ? "Skills for you, where you turn them on"
               : `Skills for everyone in ${workspaceName}`}
           </p>
           {plugin.description && (
@@ -557,8 +589,21 @@ function SkillsPlugin({
         workspaceName={workspaceName}
         wsId={wsId}
         canManage={canManage}
-        onUpdated={onChanged}
+        onUpdated={() => void onChanged()}
       />
+
+      {mine && address && (
+        <HereSection
+          name={name}
+          workspaceName={workspaceName}
+          on={pending ?? plugin.granted}
+          changing={pending !== null}
+          connected
+          ready
+          onUse={() => void turn(true)}
+          onStop={() => void turn(false)}
+        />
+      )}
 
       <PluginOwnSkills plugin={plugin} plugins={plugins} wsId={wsId} />
 
@@ -578,7 +623,7 @@ function SkillsPlugin({
           pendingLabel="Removing…"
           destructive
           onConfirm={async () => {
-            await uninstallPlugin(address, plugin.owner.kind, wsId);
+            await uninstallPlugin(address, plugin.owner.kind, wsId, []);
             // No connector goes with it, so no lifecycle event refreshes the
             // sidebar's update count.
             refreshSidebarUpdates();
@@ -624,8 +669,24 @@ function WorkspacePlugin({
   // Edit gates ride on workspace-admin *membership*, matching the server's
   // `canWriteWorkspaceScoped`.
   const canManage = useCanWriteActiveWorkspace();
+  const notify = useNotice();
   const { workspaces } = useWorkspaceContext();
   const workspaceName = workspaces.find((w) => w.id === wsId)?.name ?? "this workspace";
+  const leaving = leavingConnections(plugin, plugins);
+  const removal: PluginRemoval | undefined = plugin.address
+    ? {
+        address: plugin.address,
+        displayName: plugin.displayName,
+        wsId,
+        leaving,
+        kept: keptConnections(plugin, plugins),
+        onRemoved: (changes) => {
+          const notice = removalNotice(plugin.displayName, changes);
+          if (notice) notify(notice);
+        },
+        onFailed: onChanged,
+      }
+    : undefined;
   // An update reconfigures the connection, so each connector reads itself again.
   const [generation, setGeneration] = useState(0);
 
@@ -648,6 +709,7 @@ function WorkspacePlugin({
           workspaceName={workspaceName}
           hasSkills={plugin.skills.some((s) => s.serverName === server.serverName)}
           removable={plugin.required !== true}
+          removal={removal}
           onUpdated={handleUpdated}
           onRemoved={onRemoved}
         />
@@ -781,6 +843,7 @@ function WorkspaceConnectorView({
   hasSkills,
   hasSettingsPlacement,
   removable,
+  removal,
   error,
   onRefresh,
   onUpdated,
@@ -796,6 +859,7 @@ function WorkspaceConnectorView({
   hasSkills: boolean;
   hasSettingsPlacement: boolean;
   removable: boolean;
+  removal: PluginRemoval | undefined;
   error: string | null;
   onRefresh: () => void;
   onUpdated: () => void;
@@ -891,6 +955,7 @@ function WorkspaceConnectorView({
       {canManage && (
         <UninstallConnectorDialog
           installed={installed}
+          plugin={removal}
           open={confirmingUninstall}
           onOpenChange={setConfirmingUninstall}
           onUninstalled={(notice) => {
@@ -913,6 +978,7 @@ function WorkspaceConnector({
   workspaceName,
   hasSkills,
   removable,
+  removal,
   onUpdated,
   onRemoved,
 }: {
@@ -925,6 +991,7 @@ function WorkspaceConnector({
   workspaceName: string;
   hasSkills: boolean;
   removable: boolean;
+  removal: PluginRemoval | undefined;
   onUpdated: () => void;
   onRemoved: (notice?: OrphanNotice) => void;
 }) {
@@ -995,6 +1062,7 @@ function WorkspaceConnector({
       hasSkills={hasSkills}
       hasSettingsPlacement={hasSettingsPlacement}
       removable={removable}
+      removal={removal}
       error={error}
       onRefresh={() => void refresh()}
       onUpdated={onUpdated}
@@ -1006,6 +1074,31 @@ function WorkspaceConnector({
 // ── A person's plugin ───────────────────────────────────────────────
 
 type PersonalTab = "workspaces" | "apps" | "permissions";
+
+/** What removing a person's plugin does, and which connections it leaves. */
+function personalRemoveText(plugin: Plugin, plugins: readonly Plugin[], grants: number): string {
+  const kept = keptConnections(plugin, plugins);
+  if (!kept) return removeConsequence(grants);
+  return kept.all && plugin.address
+    ? `Removes ${plugin.address} from your account. ${kept.note}`
+    : `${removeConsequence(grants)} ${kept.note}`;
+}
+
+/**
+ * Remove a person's plugin by its address, which takes everything its record
+ * lists. A connector no plugin installed has no address and goes by its name.
+ */
+async function removePersonalPlugin(
+  plugin: Plugin,
+  plugins: readonly Plugin[],
+  wsId: string,
+): Promise<KeptConnectionChanges> {
+  if (plugin.address) {
+    return uninstallPlugin(plugin.address, "person", wsId, leavingConnections(plugin, plugins));
+  }
+  for (const { serverName } of plugin.servers) await removePersonalConnector(serverName);
+  return {};
+}
 
 function PersonalPlugin({
   plugin,
@@ -1058,6 +1151,11 @@ function PersonalPlugin({
   // A plugin is used in a workspace where its servers are granted; Use here and
   // Stop grant and revoke every one of them.
   const grantedIds = [...new Set(mine.flatMap((c) => c.grantedWorkspaces))];
+  // Remove ends the grants of the connections that go; one that stays keeps its own.
+  const leaving = leavingConnections(plugin, plugins);
+  const endingIds = new Set(
+    mine.filter((c) => leaving.includes(c.serverName)).flatMap((c) => c.grantedWorkspaces),
+  );
   const workspaceName = workspaces.find((w) => w.id === wsId)?.name ?? "this workspace";
   const here: WorkspaceRef = { id: wsId, name: workspaceName };
   // Every workspace the person belongs to, this one first, then any it is
@@ -1069,8 +1167,15 @@ function PersonalPlugin({
       .filter((id) => id !== wsId && !workspaces.some((w) => w.id === id))
       .map((id) => ({ id, name: id })),
   ];
+  // On where every connection is granted, as the listing decides it for this one.
   const isOn = (id: string) =>
-    pending[id] ?? (id === wsId ? plugin.granted : grantedIds.includes(id));
+    pending[id] ??
+    (id === wsId
+      ? plugin.granted
+      : mine.length > 0 && mine.every((c) => c.grantedWorkspaces.includes(id)));
+  // Some connections granted and not all: the agent can use those, and the
+  // plugin's own skills do not load. It can be turned fully on, or off.
+  const isPartlyOn = (id: string) => !(id in pending) && !isOn(id) && grantedIds.includes(id);
   const name = plugin.displayName;
   const connected = pluginConnected(plugin);
   // Sign out has something to end while any of its servers holds an account.
@@ -1247,6 +1352,7 @@ function PersonalPlugin({
               name={name}
               workspaceName={workspaceName}
               on={isOn(wsId)}
+              partly={isPartlyOn(wsId)}
               changing={wsId in pending}
               connected={connected}
               // Signing in follows the connector's record, so Use here waits for it.
@@ -1274,6 +1380,7 @@ function PersonalPlugin({
                       workspace={ws}
                       current={ws.id === wsId}
                       on={isOn(ws.id)}
+                      partly={isPartlyOn(ws.id)}
                       changing={ws.id in pending}
                       connected={connected}
                       onUse={() => {
@@ -1386,12 +1493,18 @@ function PersonalPlugin({
         open={confirmingRemove}
         onOpenChange={setConfirmingRemove}
         title={`Remove ${name}?`}
-        description={removeConsequence(grantedIds.length)}
+        description={personalRemoveText(plugin, plugins, endingIds.size)}
         confirmLabel="Remove"
         pendingLabel="Removing…"
         destructive
         onConfirm={async () => {
-          for (const server of serverNames) await removePersonalConnector(server);
+          const changes = await removePersonalPlugin(plugin, plugins, wsId).catch((err) => {
+            // What it would take may have changed: read it again beside the reason.
+            onChanged();
+            throw err;
+          });
+          const notice = removalNotice(name, changes);
+          if (notice) notify(notice);
           setConfirmingRemove(false);
           // Removing an ungranted personal plugin emits no workspace grant or
           // lifecycle event, so refresh the sidebar update count before leaving.
@@ -1452,6 +1565,7 @@ function HereSection({
   name,
   workspaceName,
   on,
+  partly = false,
   changing,
   connected,
   ready,
@@ -1461,6 +1575,8 @@ function HereSection({
   name: string;
   workspaceName: string;
   on: boolean;
+  /** Off, with some of its connections on. */
+  partly?: boolean;
   /** A change to this workspace's grant is in flight; `on` is where it is going. */
   changing: boolean;
   connected: boolean;
@@ -1474,11 +1590,13 @@ function HereSection({
       <PanelHeading
         title="In this workspace"
         hint={
-          !on
-            ? `Your agent can't use ${name} in ${workspaceName} until you turn it on.`
-            : connected
-              ? "On here. Only you can use it; other members can't."
-              : `On here. Connect to sign in to ${name} so your agent can use it.`
+          partly
+            ? `Partly on: your agent can use only some of ${name}'s connections in ${workspaceName}.`
+            : !on
+              ? `Your agent can't use ${name} in ${workspaceName} until you turn it on.`
+              : connected
+                ? "On here. Only you can use it; other members can't."
+                : `On here. Connect to sign in to ${name} so your agent can use it.`
         }
       />
       {on ? (
@@ -1500,15 +1618,28 @@ function HereSection({
           </Button>
         </div>
       ) : (
-        <Button
-          type="button"
-          size="sm"
-          className={cn("shrink-0", SECTION_ACTION)}
-          disabled={!ready || changing}
-          onClick={onUse}
-        >
-          {changing ? "Stopping…" : "Use here"}
-        </Button>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {partly && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className={SECTION_ACTION}
+              onClick={onStop}
+            >
+              Stop using here
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            className={cn("shrink-0", SECTION_ACTION)}
+            disabled={!ready || changing}
+            onClick={onUse}
+          >
+            {changing ? "Stopping…" : "Use here"}
+          </Button>
+        </div>
       )}
     </section>
   );
@@ -1528,6 +1659,7 @@ function WorkspaceRow({
   workspace,
   current,
   on,
+  partly,
   changing,
   connected,
   onUse,
@@ -1538,6 +1670,8 @@ function WorkspaceRow({
   /** The workspace the page is in. */
   current: boolean;
   on: boolean;
+  /** Off, with some of its connections on. */
+  partly: boolean;
   /** A change to this workspace's grant is in flight. */
   changing: boolean;
   connected: boolean;
@@ -1546,7 +1680,7 @@ function WorkspaceRow({
 }) {
   // While a change is in flight the row already shows where it is going, and
   // its disabled action says it is on the way.
-  const state = on ? (connected ? "On" : "On · Not signed in") : "Off";
+  const state = on ? (connected ? "On" : "On · Not signed in") : partly ? "Partly on" : "Off";
   return (
     <li
       className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border/60 py-2.5 last:border-b-0 last:pb-0"
@@ -1571,31 +1705,34 @@ function WorkspaceRow({
           {state}
         </div>
       </div>
-      {on ? (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="shrink-0 @max-[40rem]/main:min-h-11"
-          disabled={changing}
-          onClick={onStop}
-          aria-label={`Stop using ${pluginName} in ${workspace.name}`}
-        >
-          {changing ? "Turning on…" : "Stop using"}
-        </Button>
-      ) : (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="max-w-full shrink-0 @max-[40rem]/main:min-h-11"
-          disabled={changing}
-          onClick={onUse}
-          aria-label={`Use ${pluginName} in ${workspace.name}`}
-        >
-          <span className="truncate">{changing ? "Stopping…" : `Use in ${workspace.name}`}</span>
-        </Button>
-      )}
+      <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
+        {(on || partly) && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="shrink-0 @max-[40rem]/main:min-h-11"
+            disabled={changing}
+            onClick={onStop}
+            aria-label={`Stop using ${pluginName} in ${workspace.name}`}
+          >
+            {changing ? "Turning on…" : "Stop using"}
+          </Button>
+        )}
+        {!on && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="max-w-full shrink-0 @max-[40rem]/main:min-h-11"
+            disabled={changing}
+            onClick={onUse}
+            aria-label={`Use ${pluginName} in ${workspace.name}`}
+          >
+            <span className="truncate">{changing ? "Stopping…" : `Use in ${workspace.name}`}</span>
+          </Button>
+        )}
+      </div>
     </li>
   );
 }
